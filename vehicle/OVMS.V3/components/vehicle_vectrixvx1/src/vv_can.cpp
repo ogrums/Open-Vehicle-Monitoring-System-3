@@ -256,14 +256,16 @@ void OvmsVehicleVectrixVX1::IncomingFrameCan1(CAN_frame_t *p_frame) {
 
   case 0x00fef14c: // Charging Status Nimh ?
   {
-    // charge_v: charger side voltage (1/256 V)
+    // Spec (PGN FEF1, SA 0x4C): bytes 2,1 = charge current "pointer",
+    // 1 A per 2560 counts (the charger reuses the speed field, 1 A = 10 km/h).
+    // The former code read bytes 1,0 / 256 ("charge_v").
     // Note: m_charge_w is never set, so the former test (charge_v != 0 &&
     // m_charge_w != 0) was always false: this frame forced
     // v.c.charging=false / v.c.state=done on every reception, overriding
     // the charger status decoded from 0x00FEF74C. The charge-in-progress
     // flag is now owned by 0x00FEF74C; this frame only derives the state.
-    float charge_v = (float)(uint16_t(CAN_BYTE(1) << 8) + CAN_BYTE(0)) / 256;
-    bool charging = (charge_v != 0) && StandardMetrics.ms_v_charge_inprogress->AsBool();
+    float charge_a = (float)((CAN_BYTE(2) << 8) | CAN_BYTE(1)) / 2560;
+    bool charging = (charge_a > 0.05f) && StandardMetrics.ms_v_charge_inprogress->AsBool();
     StandardMetrics.ms_v_charge_pilot->SetValue(charging);
     StandardMetrics.ms_v_charge_mode->SetValue("standard");
     StandardMetrics.ms_v_charge_state->SetValue(charging ? "charging" : "done");
