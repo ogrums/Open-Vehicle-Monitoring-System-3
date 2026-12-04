@@ -64,9 +64,14 @@ void OvmsVehicleVectrixVX1::BatteryInit()
     {
     BmsSetCellArrangementVoltage(40, 10);
     BmsSetCellArrangementTemperature(4, 1);
-    BmsSetCellLimitsVoltage(2.6, 3.60);
+    // Sanity range only: the BMS itself flags UV < 2.65 V / OV > 3.65 V, the
+    // charger fault codes use LoCell < 2.7 V / HiCell >= 3.7 V. The previous
+    // 3.60 V upper bound discarded valid readings near full charge.
+    BmsSetCellLimitsVoltage(2.0, 4.2);
     }
-  BmsSetCellLimitsTemperature(-5, 35);
+  // Charger faults: battery hot > 45 C (charge) / 50 C (discharge), so readings
+  // up to 70 C must be accepted (the previous 35 C bound dropped normal values).
+  BmsSetCellLimitsTemperature(-20, 70);
   BmsSetCellDefaultThresholdsVoltage(0.020, 0.030);
   BmsSetCellDefaultThresholdsTemperature(2.0, 3.0);
 
