@@ -90,11 +90,17 @@ void OvmsVehicleVectrixVX1::IncomingFrameCan1(CAN_frame_t *p_frame) {
 
   case 0x00EEE005: // Motor Controller AmpSeconds, Ah Mesured since Vehicle On
   {
+    // Spec: bytes 3..0 = signed 32 bit "Amp Seconds", 3.2744E-5 A*s/bit,
+    //       (-) = battery discharge. Convert A*s -> Ah (/3600) so that
+    //       v.b.coulomb.recd [Ah] and v.b.energy.recd [kWh] have the same
+    //       scale as the "used" values (they were 3600x too large).
+    // Bytes 4,5 = "Measured Amp Hrs" in 1 Ah/bit (kept as before, unit ok).
     recd = (signed int)CAN_UINT32L(0);
     BusVoltage = CAN_BYTE(6);
-    StandardMetrics.ms_v_bat_energy_recd->SetValue((float)((recd * 0.000032744)* BusVoltage / 1000));
+    float recd_ah = (float)recd * 0.000032744f / 3600.0f;
+    StandardMetrics.ms_v_bat_energy_recd->SetValue(recd_ah * BusVoltage / 1000);
     StandardMetrics.ms_v_bat_energy_used->SetValue((float)CAN_UINTL(4) * BusVoltage / 1000);
-    StandardMetrics.ms_v_bat_coulomb_recd->SetValue((float)((recd * 0.000032744)));
+    StandardMetrics.ms_v_bat_coulomb_recd->SetValue(recd_ah);
     StandardMetrics.ms_v_bat_coulomb_used->SetValue((float)CAN_UINTL(4));
     break;
   }
