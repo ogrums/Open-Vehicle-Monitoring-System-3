@@ -118,6 +118,14 @@ void OvmsVehicleVectrixVX1::IncomingFrameCan1(CAN_frame_t *p_frame) {
     // Go m_v_env_vpeindic->SetValue((CAN_BYTE(0) & 0x10) > 0);	//Byte 0 - Bit 4
     // - VPE
 
+    // Byte 0 (2 bit fields, 00=off 01=on 10=flashing):
+    //   bits 1:0 Ready indicator, bits 3:2 Go indicator, bits 5:4 power enable (key on)
+    // v.e.on = Ready ON and Go ON (previously decoded from the IC clock frame
+    // 0x18FEE617, where byte 0 is the clock hour, so v.e.on was meaningless).
+    bool ready = (CAN_BYTE(0) & 0x03) == 0x01;
+    bool go    = ((CAN_BYTE(0) >> 2) & 0x03) == 0x01;
+    StandardMetrics.ms_v_env_on->SetValue(ready && go);
+
     StandardMetrics.ms_v_inv_temp->SetValue((int)CAN_BYTE(3));
     StandardMetrics.ms_v_mot_temp->SetValue((int)CAN_BYTE(4));
     break;
@@ -302,19 +310,10 @@ void OvmsVehicleVectrixVX1::IncomingFrameCan1(CAN_frame_t *p_frame) {
 
   case 0x18fee617:
   {
-    // Clock:
-    // if (CAN_BYTE(1) > 0 || CAN_BYTE(2) > 0 || CAN_BYTE(3) > 0)
-    // vv_clock=(((CAN_BYTE(0)*60) + CAN_BYTE(1))*60) + CAN_BYTE(2);
-
-    // check If Go Ready "ignition"
-    // bit 0 = Ready, bit 2 = Go: vehicle is "on" when both are set
-    // (the former "(a || b) == 5" test could never be true)
-    uint8_t indGoReady = CAN_BYTE(0) & 0x05;
-    if (indGoReady == 0x05) {
-      StandardMetrics.ms_v_env_on->SetValue(true);
-    } else {
-      StandardMetrics.ms_v_env_on->SetValue(false);
-    }
+    // PGN FEE6 / SA 0x17 = Instrument Cluster clock (spec "PGN - All"):
+    //   byte 0..2 = HH:MM:SS, byte 3..5 = YY:MM:DD, byte 6 = ambient light.
+    // Not used. (Ready/Go are NOT here: byte 0 is the clock hour. They are
+    // sent by the motor controller in 0x00FF0505 byte 0, see above.)
     break;
   }
 
