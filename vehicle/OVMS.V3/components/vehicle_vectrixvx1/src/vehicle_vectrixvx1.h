@@ -135,6 +135,7 @@ class OvmsVehicleVectrixVX1: public OvmsVehicle
   //  - implementation: vv_web.(h,cpp)
   //
 
+#ifdef CONFIG_OVMS_COMP_WEBSERVER
   public:
     void WebInit();
     static void WebPowerMon(PageEntry_t& p, PageContext_t& c);
@@ -142,6 +143,7 @@ class OvmsVehicleVectrixVX1: public OvmsVehicle
     //static void WebCfgBattery(PageEntry_t& p, PageContext_t& c);
     void WebDeInit();
     void GetDashboardConfig(DashboardConfig& cfg);
+#endif // CONFIG_OVMS_COMP_WEBSERVER
 
   protected:
 

@@ -37,7 +37,9 @@ static const char *TAG = "v-vectrixvx1";
 #include "vehicle_vectrixvx1.h"
 #include "ovms_metrics.h"
 #include "metrics_standard.h"
+#ifdef CONFIG_OVMS_COMP_WEBSERVER
 #include "ovms_webserver.h"
+#endif
 
 class OvmsVehicleVectrixVX1Init
   {
