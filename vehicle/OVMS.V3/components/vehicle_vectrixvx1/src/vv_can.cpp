@@ -242,30 +242,18 @@ void OvmsVehicleVectrixVX1::IncomingFrameCan1(CAN_frame_t *p_frame) {
 
   case 0x00fef14c: // Charging Status Nimh ?
   {
+    // charge_v: charger side voltage (1/256 V)
+    // Note: m_charge_w is never set, so the former test (charge_v != 0 &&
+    // m_charge_w != 0) was always false: this frame forced
+    // v.c.charging=false / v.c.state=done on every reception, overriding
+    // the charger status decoded from 0x00FEF74C. The charge-in-progress
+    // flag is now owned by 0x00FEF74C; this frame only derives the state.
     float charge_v = (float)(uint16_t(CAN_BYTE(1) << 8) + CAN_BYTE(0)) / 256;
-    if ((charge_v != 0) && (m_charge_w != 0)) { // Charging
-      // StandardMetrics.ms_v_charge_current->SetValue((unsigned
-      // int)(m_charge_w/charge_v));
-      // StandardMetrics.ms_v_charge_voltage->SetValue((unsigned int)charge_v);
-      // StandardMetrics.ms_v_charge_current->SetValue((float)(((((int)CAN_BYTE(2)&0xff)<<8)
-      // + ((int)CAN_BYTE(1)&0xff))*0.000390625));
-      StandardMetrics.ms_v_charge_pilot->SetValue(true);
-      StandardMetrics.ms_v_charge_inprogress->SetValue(true);
-      StandardMetrics.ms_v_charge_mode->SetValue("standard");
-      StandardMetrics.ms_v_charge_state->SetValue("charging");
-      StandardMetrics.ms_v_charge_substate->SetValue("onrequest");
-      StandardMetrics.ms_v_charge_climit->SetValue(
-          (unsigned int)(m_charge_w / charge_v));
-    } else { // Not charging
-      // StandardMetrics.ms_v_charge_current->SetValue(0);
-      // StandardMetrics.ms_v_charge_voltage->SetValue(0);
-      StandardMetrics.ms_v_charge_pilot->SetValue(false);
-      StandardMetrics.ms_v_charge_inprogress->SetValue(false);
-      StandardMetrics.ms_v_charge_mode->SetValue("standard");
-      StandardMetrics.ms_v_charge_state->SetValue("done");
-      StandardMetrics.ms_v_charge_substate->SetValue("onrequest");
-      StandardMetrics.ms_v_charge_climit->SetValue(0);
-    }
+    bool charging = (charge_v != 0) && StandardMetrics.ms_v_charge_inprogress->AsBool();
+    StandardMetrics.ms_v_charge_pilot->SetValue(charging);
+    StandardMetrics.ms_v_charge_mode->SetValue("standard");
+    StandardMetrics.ms_v_charge_state->SetValue(charging ? "charging" : "done");
+    StandardMetrics.ms_v_charge_substate->SetValue("onrequest");
     break;
   }
 
