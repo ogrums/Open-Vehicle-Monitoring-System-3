@@ -40,6 +40,7 @@ static const char *TAG = "webcommand";
 #include "log_buffers.h"
 #include "ovms_webserver.h"
 #include "ovms_script.h"
+#include "ovms_module.h"
 
 
 struct hcs_writebuf
@@ -72,7 +73,10 @@ HttpCommandStream::HttpCommandStream(mg_connection* nc, extram::string command,
   m_writequeue = xQueueCreate(30, sizeof(hcs_writebuf));
   char name[configMAX_TASK_NAME_LEN];
   snprintf(name, sizeof(name), "%s", command.c_str());
-  xTaskCreatePinnedToCore(CommandTask, name, CONFIG_OVMS_SYS_COMMAND_STACK_SIZE, (void*)this, 4, &m_cmdtask, CORE(1));
+  xTaskCreatePinnedToCore(CommandTask, name,
+    CONFIG_OVMS_SYS_COMMAND_STACK_SIZE, (void*)this,
+    CONFIG_OVMS_SYS_COMMAND_PRIORITY, &m_cmdtask, CORE(1));
+  AddTaskToMap(m_cmdtask);
 }
 
 HttpCommandStream::~HttpCommandStream()
@@ -125,6 +129,8 @@ void HttpCommandStream::CommandTask(void* object)
   }
 #endif // MG_ENABLE_BROADCAST && WEBSRV_USE_MG_BROADCAST
 
+  uint32_t minstackfree = uxTaskGetStackHighWaterMark(NULL);
+  ESP_LOGD(TAG, "HttpCommandStream[%p] done, min stack free=%u bytes", me->m_nc, minstackfree);
   while (me->m_nc)
     vTaskDelay(10/portTICK_PERIOD_MS);
   delete me;
@@ -134,6 +140,7 @@ void HttpCommandStream::CommandTask(void* object)
 
 void HttpCommandStream::ProcessQueue()
 {
+  // Note: running within Mongoose context, MongooseLock not needed
   size_t txlen = 0;
   hcs_writebuf wbuf;
 

@@ -32,7 +32,7 @@
 static const char *TAG = "SIM7000";
 
 #include <string.h>
-#include "ovms_peripherals.h"
+#include "simcom_powering.h"
 #include "simcom_7000.h"
 
 const char model[] = "SIM7000";
@@ -46,7 +46,7 @@ class simcom7000Init
 simcom7000Init::simcom7000Init()
   {
   ESP_LOGI(TAG, "Registering SIM7000 modem driver (4650)");
-  MyModemFactory.RegisterModemDriver<simcom7000>(model,name);
+  MyCellularModemFactory.RegisterCellularModemDriver<simcom7000>(model,name);
   }
 
 simcom7000::simcom7000()
@@ -56,6 +56,10 @@ simcom7000::simcom7000()
 simcom7000::~simcom7000()
   {
   }
+
+std::string simcom7000::GetNetTypes() {
+  return "auto 2G 4G";
+}
 
 const char* simcom7000::GetModel()
   {
@@ -67,16 +71,13 @@ const char* simcom7000::GetName()
   return name;
   }
 
+
 void simcom7000::PowerCycle()
   {
-  ESP_LOGI(TAG, "Power Cycle (SIM7000)");
-  uart_flush(m_modem->m_uartnum); // Flush the ring buffer, to try to address MUX start issues
-#ifdef CONFIG_OVMS_COMP_MAX7317
-  MyPeripherals->m_max7317->Output(MODEM_EGPIO_PWR, 0); // Modem EN/PWR line low
-  MyPeripherals->m_max7317->Output(MODEM_EGPIO_PWR, 1); // Modem EN/PWR line high
-  vTaskDelay(2000 / portTICK_PERIOD_MS);
-  MyPeripherals->m_max7317->Output(MODEM_EGPIO_PWR, 0); // Modem EN/PWR line low
-#endif // #ifdef CONFIG_OVMS_COMP_MAX7317
+  ESP_LOGV(TAG, "Power Cycle");
+  uart_wait_tx_done(m_modem->m_uartnum, portMAX_DELAY);
+  uart_flush(m_modem->m_uartnum);       // Flush the ring buffer, to try to address MUX start issues
+  SimcomPowerCycle(-1,1050, 1250);
   }
 
 bool simcom7000::State1Leave(modem::modem_state1_t oldstate)
@@ -115,14 +116,16 @@ modem::modem_state1_t simcom7000::State1Ticker1(modem::modem_state1_t curstate)
       {
       case 8:
         m_modem->tx("ATE0\r\n");
+        break;
       case 10:
         m_modem->tx("AT+CPIN?;+CREG=1;+CTZU=1;+CTZR=1;+CMGF=1;+CNMI=1,2,0,0,0;+CSDH=1;+CMEE=2;+CSQ;S0=0\r\n");
         break;
       case 12:
-        m_modem->tx("AT+CGMR;+ICCID\r\n");
+        m_modem->tx("AT+CGMR;+CICCID\r\n");
         break;
       case 20:
-        m_modem->tx("AT+CMUX=0\r\n");
+        // start MUX mode, route URCs to MUX channel 3 (POLL)
+        m_modem->tx("AT+CMUX=0;+CATR=6\r\n");
         break;
       }
     return modem::None;

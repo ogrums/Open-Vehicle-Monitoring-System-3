@@ -67,9 +67,9 @@
 #include "sdcard.h"
 #endif // #ifdef CONFIG_OVMS_COMP_SDCARD
 
-#ifdef CONFIG_OVMS_COMP_MODEM
-#include "ovms_modem.h"
-#endif // #ifdef CONFIG_OVMS_COMP_MODEM
+#ifdef CONFIG_OVMS_COMP_CELLULAR
+#include "ovms_cellular.h"
+#endif // #ifdef CONFIG_OVMS_COMP_CELLULAR
 
 #ifdef CONFIG_OVMS_COMP_OBD2ECU
 #include "obd2ecu.h"
@@ -79,11 +79,16 @@
 #include "ext12v.h"
 #endif // #ifdef CONFIG_OVMS_COMP_EXT12V
 
+
 #define MODULE_GPIO_SW2           0       // SW2: firmware download / factory reset
+
+// ------------------------------- Default GPIO mapping ------------------------------------------
+#ifdef CONFIG_OVMS_HW_DEFAULT_GPIO_MAP
 
 #define VSPI_PIN_MISO             19
 #define VSPI_PIN_MOSI             23
 #define VSPI_PIN_CLK              18
+
 #define VSPI_PIN_MCP2515_1_CS     5
 #define VSPI_PIN_MAX7317_CS       21
 #define VSPI_PIN_MCP2515_2_CS     27
@@ -98,12 +103,13 @@
 #define ESP32CAN_PIN_TX           25
 #define ESP32CAN_PIN_RX           26
 
-#define MAX7317_MDM_EN            0
-#define MAX7317_SW_CTL            1
-#define MAX7317_CAN1_EN           2
-#define MAX7317_MDM_DTR           3
-#define MAX7317_EGPIO_1           2
-#define MAX7317_EGPIO_2           3
+#define MAX7317_MDM_EN            0     // Modem power switch (MODEM_EGPIO_PWR)
+#define MAX7317_SW_CTL            1     // EXT_12V power switch
+#define MAX7317_CAN1_EN           2     // = EGPIO_1, CAN1 (ESP32CAN) transceiver control
+#define MAX7317_MDM_DTR           3     // = EGPIO_2, Modem sleep control (MODEM_EGPIO_DTR)
+
+#define MAX7317_EGPIO_1           2     // = CAN1_EN
+#define MAX7317_EGPIO_2           3     // = MDM_DTR
 #define MAX7317_EGPIO_3           4
 #define MAX7317_EGPIO_4           5
 #define MAX7317_EGPIO_5           6
@@ -134,6 +140,13 @@
 #define MODEM_EGPIO_PWR           0
 #define MODEM_EGPIO_DTR           3
 
+#endif // CONFIG_HW_DEFAULT_GPIO_MAP
+
+// ------------------------------ Alternative GPIO mapping ------------------------------------------
+#ifdef CONFIG_OVMS_HW_REMAP_GPIO
+#include CONFIG_OVMS_GPIO_MAP_FILE
+#endif  // CONFIG_OVMS_HW_REMAP_GPIO
+
 class Peripherals : public InternalRamAllocated
   {
   public:
@@ -161,7 +174,10 @@ class Peripherals : public InternalRamAllocated
 #endif // #ifdef CONFIG_OVMS_COMP_BLUETOOTH
 
 #ifdef CONFIG_OVMS_COMP_ADC
-    esp32adc* m_esp32adc;
+    // Initialised here, not just in the constructor: the constructor publishes
+    // MyPeripherals before it creates its members, so anything running during
+    // that window sees this pointer.
+    esp32adc* m_esp32adc = nullptr;
 #endif // #ifdef CONFIG_OVMS_COMP_ADC
 
 #ifdef CONFIG_OVMS_COMP_MCP2515
@@ -177,9 +193,9 @@ class Peripherals : public InternalRamAllocated
     sdcard* m_sdcard;
 #endif // #ifdef CONFIG_OVMS_COMP_SDCARD
 
-#ifdef CONFIG_OVMS_COMP_MODEM
-    modem* m_modem;
-#endif // #ifdef CONFIG_OVMS_COMP_MODEM
+#ifdef CONFIG_OVMS_COMP_CELLULAR
+    modem* m_cellular_modem;
+#endif // #ifdef CONFIG_OVMS_COMP_CELLULAR
 
 #ifdef CONFIG_OVMS_COMP_OBD2ECU
     obd2ecu* m_obd2ecu;

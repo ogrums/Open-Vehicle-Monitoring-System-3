@@ -46,7 +46,11 @@ static const char *TAG = "ovms-server-v2";
 #include "esp_system.h"
 #include "ovms_utils.h"
 #include "ovms_boot.h"
+#include <iomanip>  // für std::fixed, std::setprecision
+#include <cmath>    // für std::isnan
+#if CONFIG_MG_ENABLE_SSL
 #include "ovms_tls.h"
+#endif
 
 // should this go in the .h or in the .cpp?
 typedef union {
@@ -177,15 +181,29 @@ static void OvmsServerV2MongooseCallback(struct mg_connection *nc, int ev, void 
   {
   switch (ev)
     {
+#ifdef CONFIG_OVMS_SC_JAVASCRIPT_DUKTAPE
+    case MG_EV_POLL:
+      {
+      if (MyOvmsServerV2)
+        {
+        // Check for completed async Javascript jobs:
+        MyOvmsServerV2->CheckDuktapeJobsCompleted();
+        }
+      }
+      break;
+#endif
     case MG_EV_CONNECT:
       {
       int *success = (int*)p;
-      ESP_LOGV(TAG, "OvmsServerV2MongooseCallback(MG_EV_CONNECT=%d)",*success);
+      ESP_LOGD(TAG, "OvmsServerV2MongooseCallback(MG_EV_CONNECT=%d)",*success);
       if (*success == 0)
         {
         // Successful connection
         ESP_LOGI(TAG, "Connection successful");
-        if (MyOvmsServerV2) MyOvmsServerV2->SendLogin(nc);
+        if (MyOvmsServerV2)
+          {
+          MyOvmsServerV2->SendLogin(nc);
+          }
         }
       else
         {
@@ -193,6 +211,7 @@ static void OvmsServerV2MongooseCallback(struct mg_connection *nc, int ev, void 
         ESP_LOGW(TAG, "Connection failed");
         if (MyOvmsServerV2)
           {
+          MyOvmsServerV2->m_mgconn = NULL;
           MyOvmsServerV2->SetStatus("Error: Connection failed", true, OvmsServerV2::WaitReconnect);
           MyOvmsServerV2->m_connretry = 60;
           }
@@ -200,25 +219,19 @@ static void OvmsServerV2MongooseCallback(struct mg_connection *nc, int ev, void 
       }
       break;
     case MG_EV_CLOSE:
-      ESP_LOGV(TAG, "OvmsServerV2MongooseCallback(MG_EV_CLOSE)");
+      ESP_LOGD(TAG, "OvmsServerV2MongooseCallback(MG_EV_CLOSE)");
       if (MyOvmsServerV2)
         {
-        if (MyOvmsServerV2->m_state == OvmsServerV2::Authenticating)
-          {
-          MyOvmsServerV2->SetStatus("Authentication error (wrong ID/password)", true, OvmsServerV2::WaitReconnect);
-          MyOvmsServerV2->Reconnect(120);
-          }
-        else
-          {
-          MyOvmsServerV2->SetStatus("Disconnected", false, OvmsServerV2::WaitReconnect);
-          MyOvmsServerV2->Reconnect(60);
-          }
+        MyOvmsServerV2->HandleClose(nc);
         }
       break;
     case MG_EV_RECV:
       ESP_LOGV(TAG, "OvmsServerV2MongooseCallback(MG_EV_RECV)");
       if (MyOvmsServerV2)
-        mbuf_remove(&nc->recv_mbuf, MyOvmsServerV2->IncomingData((uint8_t*)nc->recv_mbuf.buf, nc->recv_mbuf.len));
+        {
+        size_t read = MyOvmsServerV2->IncomingData((uint8_t*)nc->recv_mbuf.buf, nc->recv_mbuf.len);
+        mbuf_remove(&nc->recv_mbuf, read);
+        }
       break;
     default:
       break;
@@ -227,7 +240,7 @@ static void OvmsServerV2MongooseCallback(struct mg_connection *nc, int ev, void 
 
 void OvmsServerV2::ProcessServerMsg()
   {
-  m_lastrx_time = esp_log_timestamp();
+  NoteReceive();
   std::string line = m_buffer->ReadLine();
 
   if (line.compare(0,7,"MP-S 0 ") == 0)
@@ -246,8 +259,7 @@ void OvmsServerV2::ProcessServerMsg()
     if (m_token == token)
       {
       SetStatus("Error: Detected token replay attack/collision", true, WaitReconnect);
-      Reconnect(60);
-      m_connretry = 60; // Try again in 60 seconds...
+      Reconnect(60); // Try again in 60 seconds...
       return;
       }
     uint8_t sdigest[OVMS_MD5_SIZE];
@@ -310,6 +322,8 @@ void OvmsServerV2::ProcessServerMsg()
     m_pending_notify_data_last = 0;
     m_pending_notify_data_retransmit = 0;
     m_connretry = 0;
+    m_auth_errcnt = 0;
+    m_ping_ticker = 0;
 
     StandardMetrics.ms_s_v2_connected->SetValue(true);
     if (m_paranoid)
@@ -363,7 +377,7 @@ void OvmsServerV2::ProcessServerMsg()
 
     delete pm_crypto1;
     delete pm_crypto2;
-    delete d;
+    delete[] d;
     ESP_LOGI(TAG, "Decoded Paranoid Msg: %s",line.c_str());
     }
 
@@ -515,7 +529,7 @@ void OvmsServerV2::ProcessCommand(const char* payload)
       MyNotify.NotifyCommand("info","charge.stopped","stat");
       *buffer << "MP-0 c6,0";
       break;
-    case 7: // Execute command
+    case 7: // Execute shell command, parameter <cmd> → sync result <output>
       {
       BufferedShell* bs = new BufferedShell(false, COMMAND_RESULT_NORMAL);
       bs->SetSecure(true); // this is an authorized channel
@@ -524,7 +538,56 @@ void OvmsServerV2::ProcessCommand(const char* payload)
       extram::string val; bs->Dump(val);
       delete bs;
       *buffer << "MP-0 c7,0,";
-      *buffer << mp_encode(val);
+      *buffer << mp_encode(val, m_legacy_field_enc);
+      break;
+      }
+    case 8: // Execute javascript command, parameters <id>,<cmd> → async result <id>,<output>
+      {
+      // Parse & check parameters:
+      char *id0 = sep ? sep+1 : NULL;
+      if (!id0 || !*id0)
+        {
+        *buffer << "MP-0 c8,1," << id0 << ",Missing ID";
+        break;
+        }
+      char *cmd0 = index(id0, ',');
+      if (!cmd0 || !*cmd0)
+        {
+        *buffer << "MP-0 c8,1," << id0 << ",Missing command";
+        break;
+        }
+      std::string id(id0, cmd0-id0);
+      std::string cmd(++cmd0);
+      
+      #ifndef CONFIG_OVMS_SC_JAVASCRIPT_DUKTAPE
+        *buffer << "MP-0 c8,1," << id << ",No JavaScript support in firmware";
+      #else
+        if (!MyDuktape.DukTapeAvailable())
+          {
+          *buffer << "MP-0 c8,1," << id << ",JavaScript engine not started";
+          }
+        else
+          {
+          // Prepare async Javascript execution:
+          auto job = new DuktapeEvalJob(cmd, id);
+          if (!job)
+            {
+            *buffer << "MP-0 c8,1," << id << ",Out of memory";
+            }
+          else if (!job->Dispatch(pdMS_TO_TICKS(50)))
+            {
+            *buffer << "MP-0 c8,1," << id << ",JavaScript queue overflow";
+            delete job;
+            }
+          else
+            {
+            // The command has been queued for execution by the Duktape task,
+            // MG_EV_POLL → CheckDuktapeJobsCompleted() handles sending the result
+            ESP_LOGD(TAG, "DuktapeEvalJob ID '%s' command '%s' queued", id.c_str(), cmd.c_str());
+            m_duktape_jobs.push_back(job);
+            }
+          }
+      #endif
       break;
       }
     case 10: // Set Charge Mode
@@ -696,36 +759,97 @@ void OvmsServerV2::ProcessCommand(const char* payload)
         *buffer << "MP-0 c" << command << ",1,No command";
       else
         {
-#ifdef CONFIG_OVMS_COMP_MODEM
+#ifdef CONFIG_OVMS_COMP_CELLULAR
         *buffer << "AT+CUSD=1,\"" << sep+1 << "\",15\r\n";
         extram::string msg = buffer->str();
         buffer->str("");
-        if (MyPeripherals->m_modem->txcmd(msg.c_str(), msg.length()))
-          *buffer << "MP-0 c" << command << ",0";
-        else
+        if (!MyPeripherals->m_cellular_modem->m_cmd_mutex.Lock(0))
+          {
           *buffer << "MP-0 c" << command << ",1,Cannot send command";
-#else // #ifdef CONFIG_OVMS_COMP_MODEM
+          }
+        else
+          {
+          if (MyPeripherals->m_cellular_modem->txcmd(msg.c_str(), msg.length()))
+            *buffer << "MP-0 c" << command << ",0";
+          else
+            *buffer << "MP-0 c" << command << ",1,Cannot send command";
+          MyPeripherals->m_cellular_modem->m_cmd_mutex.Unlock();
+          }
+#else // #ifdef CONFIG_OVMS_COMP_CELLULAR
         *buffer << "MP-0 c" << command << ",1,No modem";
-#endif // #ifdef CONFIG_OVMS_COMP_MODEM
+#endif // #ifdef CONFIG_OVMS_COMP_CELLULAR
         }
       break;
     case 49: // Send raw AT command
-      *buffer << "MP-0 c" << command << ",2";
+      if (!sep)
+        *buffer << "MP-0 c" << command << ",1,No command";
+      else
+        {
+#ifdef CONFIG_OVMS_COMP_CELLULAR
+        std::string cellcmd = "cellular cmd ";
+        cellcmd += ++sep;
+        std::string cellres = BufferedShell::ExecuteCommand(cellcmd, true);
+        if (cellres.empty())
+          *buffer << "MP-0 c" << command << ",1,Timeout/no response";
+        else if (cellres.find("ERROR") != std::string::npos)
+          *buffer << "MP-0 c" << command << ",1," << cellres;
+        else
+          *buffer << "MP-0 c" << command << ",0," << cellres;
+#else // #ifdef CONFIG_OVMS_COMP_CELLULAR
+        *buffer << "MP-0 c" << command << ",1,No modem";
+#endif // #ifdef CONFIG_OVMS_COMP_CELLULAR
+        }
       break;
     default:
       *buffer << "MP-0 c" << command << ",2";
       break;
     }
 
-  Transmit(buffer->str().c_str());
+  if (buffer->tellp() > 0)
+    Transmit(buffer->str().c_str());
   delete buffer;
   }
 
-void OvmsServerV2::Transmit(const std::string& message)
+
+#ifdef CONFIG_OVMS_SC_JAVASCRIPT_DUKTAPE
+
+void OvmsServerV2::CheckDuktapeJobsCompleted()
   {
-  OvmsMutexLock mg(&m_mgconn_mutex);
-  if (!m_mgconn)
-    return;
+  auto it = m_duktape_jobs.begin();
+  while (it != m_duktape_jobs.end())
+    {
+    DuktapeEvalJob *job = *it;
+    if (job->CheckComplete())
+      {
+      std::string id = job->GetID();
+      ESP_LOGD(TAG, "DuktapeEvalJob ID '%s' complete", id.c_str());
+      // send response:
+      std::string msg = "MP-0 c8,0,";
+      msg += id;
+      msg += ",";
+      msg += mp_encode(job->GetOutput(), m_legacy_field_enc);
+      Transmit(msg);
+      // done:
+      delete job;
+      it = m_duktape_jobs.erase(it);
+      }
+    else
+      {
+      //ESP_LOGV(TAG, "DuktapeEvalJob ID '%s' waiting", job->GetID().c_str());
+      ++it;
+      }
+    }
+  }
+
+#endif // CONFIG_OVMS_SC_JAVASCRIPT_DUKTAPE
+
+
+bool OvmsServerV2::Transmit(const std::string& message, TickType_t timeout /*=portMAX_DELAY*/)
+  {
+  auto mglock = MongooseLock(timeout);
+
+  if (!mglock || !m_mgconn)
+    return false;
 
   int len = message.length();
   char* s = new char[(len*2)+4];
@@ -761,7 +885,7 @@ void OvmsServerV2::Transmit(const std::string& message)
     strcat(s,code);
     base64encode(d, len-6, (uint8_t*)s+8);
     // The messdage is now in paranoid mode...
-    delete d;
+    delete[] d;
     delete pm_crypto1;
     delete pm_crypto2;
     }
@@ -775,6 +899,7 @@ void OvmsServerV2::Transmit(const std::string& message)
 
   delete [] buf;
   delete [] s;
+  return true;
   }
 
 void OvmsServerV2::SetStatus(const char* status, bool fault, State newstate)
@@ -784,9 +909,22 @@ void OvmsServerV2::SetStatus(const char* status, bool fault, State newstate)
   else
     ESP_LOGI(TAG, "Status: %s", status);
   m_status = status;
-  if (newstate != Undefined)
+  if (newstate != Undefined && newstate != m_state)
     {
     m_state = newstate;
+    if (m_state == OvmsServerV2::Connected)
+      {
+      m_connected_since = monotonictime;
+      m_last_rx = m_connected_since;
+      m_probe_sent = false;
+      }
+    else
+      {
+      m_connected_since = 0;
+      if (m_state == OvmsServerV2::WaitNetwork)
+        m_last_rx = 0;
+      m_probe_sent = false;
+      }
     switch (m_state)
       {
       case OvmsServerV2::WaitNetwork:
@@ -854,16 +992,29 @@ void OvmsServerV2::Connect()
     }
 
   SetStatus("Connecting...", false, Connecting);
-  OvmsMutexLock mg(&m_mgconn_mutex);
+  auto mglock = MongooseLock();
   struct mg_mgr* mgr = MyNetManager.GetMongooseMgr();
+  if (!mgr)
+    {
+    SetStatus("Error: network manager not available", true, WaitReconnect);
+    m_connretry = 20; // Try again in 20 seconds...
+    return;
+    }
+
   struct mg_connect_opts opts;
   const char* err;
   memset(&opts, 0, sizeof(opts));
   opts.error_string = &err;
   if (m_tls)
     {
+#if CONFIG_MG_ENABLE_SSL
     opts.ssl_ca_cert = MyOvmsTLS.GetTrustedList();
     opts.ssl_server_name = m_server.c_str();
+#else
+    ESP_LOGE(TAG, "mg_connect(%s) failed: SSL support disabled", address.c_str());
+    SetStatus("Error: Connection failed (SSL support disabled)", true, Undefined);
+    return;
+#endif
     }
   if ((m_mgconn = mg_connect_opt(mgr, address.c_str(), OvmsServerV2MongooseCallback, opts)) == NULL)
     {
@@ -877,7 +1028,7 @@ void OvmsServerV2::Connect()
 
 void OvmsServerV2::Disconnect()
   {
-  OvmsMutexLock mg(&m_mgconn_mutex);
+  auto mglock = MongooseLock();
   if (m_mgconn)
     {
     m_mgconn->flags |= MG_F_CLOSE_IMMEDIATELY;
@@ -885,13 +1036,15 @@ void OvmsServerV2::Disconnect()
     }
   m_buffer->EmptyAll();
   m_connretry = 0;
+  m_connected_since = 0;
+  m_probe_sent = false;
   StandardMetrics.ms_s_v2_connected->SetValue(false);
   StandardMetrics.ms_s_v2_peers->SetValue(0);
   }
 
 void OvmsServerV2::Reconnect(int connretry)
   {
-  OvmsMutexLock mg(&m_mgconn_mutex);
+  auto mglock = MongooseLock();
   if (m_mgconn)
     {
     m_mgconn->flags |= MG_F_CLOSE_IMMEDIATELY;
@@ -899,8 +1052,18 @@ void OvmsServerV2::Reconnect(int connretry)
     }
   m_buffer->EmptyAll();
   m_connretry = connretry;
+  if (connretry < 0)
+    m_last_rx = 0;
+  m_connected_since = 0;
+  m_probe_sent = false;
   StandardMetrics.ms_s_v2_connected->SetValue(false);
   StandardMetrics.ms_s_v2_peers->SetValue(0);
+  }
+
+void OvmsServerV2::NoteReceive()
+  {
+  m_last_rx = monotonictime;
+  m_probe_sent = false;
   }
 
 size_t OvmsServerV2::IncomingData(uint8_t* data, size_t len)
@@ -920,7 +1083,7 @@ size_t OvmsServerV2::IncomingData(uint8_t* data, size_t len)
 
 void OvmsServerV2::SendLogin(struct mg_connection *nc)
   {
-  OvmsMutexLock mg(&m_mgconn_mutex);
+  // Mongoose event handler, mongoose lock already set
 
   SetStatus("Logging in...", false, Authenticating);
 
@@ -953,6 +1116,40 @@ void OvmsServerV2::SendLogin(struct mg_connection *nc)
   m_connretry = 60; // Give the server 60 seconds to respond
   }
 
+void OvmsServerV2::HandleClose(struct mg_connection *nc)
+  {
+  // The only case of a scheduled disconnect is by "server v2 stop", in which case MyOvmsServerV2 is
+  // alread NULL, so this can only be an unexpected connection drop; check cause:
+  if (m_state == OvmsServerV2::Authenticating)
+    {
+    // A disconnect during the Authenticating phase may be caused by either an auth issue (server closes
+    // connection), or by losing the connection due to some network issue.
+    // Allow for three consecutive failing attempts (with growing retry intervals), then stop & alert
+    // to avoid IP blocking:
+    if (m_auth_errcnt < 3)
+      {
+      SetStatus("Authentication error (wrong ID/password), retrying", true, OvmsServerV2::Disconnected);
+      ++m_auth_errcnt;
+      Reconnect(m_auth_errcnt * 60);
+      }
+    else
+      {
+      // final:
+      SetStatus("Authentication error (wrong ID/password), fix & restart", true, OvmsServerV2::Disconnected);
+      Reconnect(-1);
+      MyNotify.NotifyString("alert", "server.v2.auth.failure",
+        "Incorrect server V2 login credentials\n"
+        "V2 server connection suspended, verify configuration");
+      }
+    }
+  else if (m_state != OvmsServerV2::WaitReconnect)
+    {
+    // Unscheduled connection drop from any other state, not already waiting to reconnect:
+    SetStatus("Connection lost, reconnecting", true, OvmsServerV2::WaitReconnect);
+    Reconnect(10);
+    }
+  }
+
 void OvmsServerV2::TransmitMsgStat(bool always)
   {
   m_now_stat = false;
@@ -971,6 +1168,7 @@ void OvmsServerV2::TransmitMsgStat(bool always)
     StandardMetrics.ms_v_charge_timermode->IsModifiedAndClear(MyOvmsServerV2Modifier) |
     StandardMetrics.ms_v_charge_timerstart->IsModifiedAndClear(MyOvmsServerV2Modifier) |
     StandardMetrics.ms_v_bat_cac->IsModifiedAndClear(MyOvmsServerV2Modifier) |
+    StandardMetrics.ms_v_bat_capacity->IsModifiedAndClear(MyOvmsServerV2Modifier) |
     StandardMetrics.ms_v_charge_duration_full->IsModifiedAndClear(MyOvmsServerV2Modifier) |
     StandardMetrics.ms_v_charge_duration_range->IsModifiedAndClear(MyOvmsServerV2Modifier) |
     StandardMetrics.ms_v_charge_duration_soc->IsModifiedAndClear(MyOvmsServerV2Modifier) |
@@ -983,7 +1181,12 @@ void OvmsServerV2::TransmitMsgStat(bool always)
     StandardMetrics.ms_v_bat_voltage->IsModifiedAndClear(MyOvmsServerV2Modifier) |
     StandardMetrics.ms_v_bat_soh->IsModifiedAndClear(MyOvmsServerV2Modifier) |
     StandardMetrics.ms_v_charge_power->IsModifiedAndClear(MyOvmsServerV2Modifier) |
-    StandardMetrics.ms_v_charge_efficiency->IsModifiedAndClear(MyOvmsServerV2Modifier);
+    StandardMetrics.ms_v_charge_efficiency->IsModifiedAndClear(MyOvmsServerV2Modifier) |
+    StandardMetrics.ms_v_bat_current->IsModifiedAndClear(MyOvmsServerV2Modifier) |
+    StandardMetrics.ms_v_bat_range_speed->IsModifiedAndClear(MyOvmsServerV2Modifier) |
+    StandardMetrics.ms_v_charge_kwh_grid->IsModifiedAndClear(MyOvmsServerV2Modifier) |
+    StandardMetrics.ms_v_charge_kwh_grid_total->IsModifiedAndClear(MyOvmsServerV2Modifier) |
+    StandardMetrics.ms_v_charge_timestamp->IsModifiedAndClear(MyOvmsServerV2Modifier);
 
   // Quick exit if nothing modified
   if ((!always)&&(!modified)) return;
@@ -991,6 +1194,7 @@ void OvmsServerV2::TransmitMsgStat(bool always)
   int mins_range = StandardMetrics.ms_v_charge_duration_range->AsInt();
   int mins_soc = StandardMetrics.ms_v_charge_duration_soc->AsInt();
   bool charging = StandardMetrics.ms_v_charge_inprogress->AsBool();
+  metric_unit_t units_speed = (m_units_distance == Miles) ? Mph : Kph;
 
   extram::ostringstream buffer;
   buffer
@@ -1063,15 +1267,121 @@ void OvmsServerV2::TransmitMsgStat(bool always)
     << ","
     << StandardMetrics.ms_v_bat_voltage->AsFloat()
     << ","
-    << StandardMetrics.ms_v_bat_soh->AsInt()
+    << StandardMetrics.ms_v_bat_soh->AsFloat()
     << ","
     << StandardMetrics.ms_v_charge_power->AsFloat()
     << ","
     << StandardMetrics.ms_v_charge_efficiency->AsFloat()
+    << ","
+    << StandardMetrics.ms_v_bat_current->AsFloat()
+    << ","
+    << std::setprecision(1)
+    << StandardMetrics.ms_v_bat_range_speed->AsFloat(0, units_speed)
+    << ","
+    << StandardMetrics.ms_v_charge_kwh_grid->AsFloat()
+    << ","
+    << StandardMetrics.ms_v_charge_kwh_grid_total->AsFloat()
+    << ","
+    << StandardMetrics.ms_v_bat_capacity->AsFloat()
+    << ","
+    << StandardMetrics.ms_v_charge_timestamp->AsString("-1", Seconds, 0)
     ;
 
   Transmit(buffer.str().c_str());
   }
+
+void OvmsServerV2::TransmitMsgGen(bool always)
+  {
+  m_now_gen = false;
+
+  bool modified =
+    StandardMetrics.ms_v_gen_inprogress->IsModifiedAndClear(MyOvmsServerV2Modifier) |
+    StandardMetrics.ms_v_gen_pilot->IsModifiedAndClear(MyOvmsServerV2Modifier) |
+    StandardMetrics.ms_v_gen_voltage->IsModifiedAndClear(MyOvmsServerV2Modifier) |
+    StandardMetrics.ms_v_gen_current->IsModifiedAndClear(MyOvmsServerV2Modifier) |
+    StandardMetrics.ms_v_gen_power->IsModifiedAndClear(MyOvmsServerV2Modifier) |
+    StandardMetrics.ms_v_gen_efficiency->IsModifiedAndClear(MyOvmsServerV2Modifier) |
+    StandardMetrics.ms_v_gen_type->IsModifiedAndClear(MyOvmsServerV2Modifier) |
+    StandardMetrics.ms_v_gen_state->IsModifiedAndClear(MyOvmsServerV2Modifier) |
+    StandardMetrics.ms_v_gen_substate->IsModifiedAndClear(MyOvmsServerV2Modifier) |
+    StandardMetrics.ms_v_gen_mode->IsModifiedAndClear(MyOvmsServerV2Modifier) |
+    StandardMetrics.ms_v_gen_climit->IsModifiedAndClear(MyOvmsServerV2Modifier) |
+    StandardMetrics.ms_v_gen_limit_range->IsModifiedAndClear(MyOvmsServerV2Modifier) |
+    StandardMetrics.ms_v_gen_limit_soc->IsModifiedAndClear(MyOvmsServerV2Modifier) |
+    StandardMetrics.ms_v_gen_kwh->IsModifiedAndClear(MyOvmsServerV2Modifier) |
+    StandardMetrics.ms_v_gen_limit_range->IsModifiedAndClear(MyOvmsServerV2Modifier) |
+    StandardMetrics.ms_v_gen_limit_soc->IsModifiedAndClear(MyOvmsServerV2Modifier) |
+    StandardMetrics.ms_v_gen_kwh_grid->IsModifiedAndClear(MyOvmsServerV2Modifier) |
+    StandardMetrics.ms_v_gen_kwh_grid_total->IsModifiedAndClear(MyOvmsServerV2Modifier) |
+    StandardMetrics.ms_v_gen_time->IsModifiedAndClear(MyOvmsServerV2Modifier) |
+    StandardMetrics.ms_v_gen_timermode->IsModifiedAndClear(MyOvmsServerV2Modifier) |
+    StandardMetrics.ms_v_gen_timerstart->IsModifiedAndClear(MyOvmsServerV2Modifier) |
+    StandardMetrics.ms_v_gen_duration_empty->IsModifiedAndClear(MyOvmsServerV2Modifier) |
+    StandardMetrics.ms_v_gen_duration_range->IsModifiedAndClear(MyOvmsServerV2Modifier) |
+    StandardMetrics.ms_v_gen_duration_soc->IsModifiedAndClear(MyOvmsServerV2Modifier) |
+    StandardMetrics.ms_v_gen_temp->IsModifiedAndClear(MyOvmsServerV2Modifier) |
+    StandardMetrics.ms_v_gen_timestamp->IsModifiedAndClear(MyOvmsServerV2Modifier);
+
+  // Quick exit if nothing modified
+  if ((!always)&&(!modified)) return;
+
+  extram::ostringstream buffer;
+  buffer
+    << std::fixed
+    << std::setprecision(1)
+    << "MP-0 X"
+    << StandardMetrics.ms_v_gen_inprogress->AsBool()
+    << ","
+    << StandardMetrics.ms_v_gen_pilot->AsBool()
+    << ","
+    << StandardMetrics.ms_v_gen_voltage->AsInt()
+    << ","
+    << StandardMetrics.ms_v_gen_current->AsFloat()
+    << ","
+    << StandardMetrics.ms_v_gen_power->AsFloat()
+    << ","
+    << StandardMetrics.ms_v_gen_efficiency->AsFloat()
+    << ","
+    << StandardMetrics.ms_v_gen_type->AsString("")
+    << ","
+    << StandardMetrics.ms_v_gen_state->AsString("stopped")
+    << ","
+    << StandardMetrics.ms_v_gen_substate->AsString("")
+    << ","
+    << StandardMetrics.ms_v_gen_mode->AsString("standard")
+    << ","
+    << StandardMetrics.ms_v_gen_climit->AsFloat()
+    << ","
+    << StandardMetrics.ms_v_gen_limit_range->AsFloat(0, m_units_distance)
+    << ","
+    << StandardMetrics.ms_v_gen_limit_soc->AsInt()
+    << ","
+    << StandardMetrics.ms_v_gen_kwh->AsFloat()
+    << ","
+    << StandardMetrics.ms_v_gen_kwh_grid->AsFloat()
+    << ","
+    << StandardMetrics.ms_v_gen_kwh_grid_total->AsFloat()
+    << ","
+    << StandardMetrics.ms_v_gen_time->AsInt(0,Seconds)
+    << ","
+    << StandardMetrics.ms_v_gen_timermode->AsBool()
+    << ","
+    << StandardMetrics.ms_v_gen_timerstart->AsInt()
+    << ","
+    << StandardMetrics.ms_v_gen_duration_empty->AsInt()
+    << ","
+    << StandardMetrics.ms_v_gen_duration_range->AsInt()
+    << ","
+    << StandardMetrics.ms_v_gen_duration_soc->AsInt()
+    << ","
+    << StandardMetrics.ms_v_gen_temp->AsFloat()
+    << ","
+    << StandardMetrics.ms_v_gen_timestamp->AsString("-1", Seconds, 0)
+    ;
+
+  Transmit(buffer.str().c_str());
+  }
+
 
 void OvmsServerV2::TransmitMsgGPS(bool always)
   {
@@ -1083,6 +1393,7 @@ void OvmsServerV2::TransmitMsgGPS(bool always)
     StandardMetrics.ms_v_pos_direction->IsModifiedAndClear(MyOvmsServerV2Modifier) |
     StandardMetrics.ms_v_pos_altitude->IsModifiedAndClear(MyOvmsServerV2Modifier) |
     StandardMetrics.ms_v_pos_gpslock->IsModifiedAndClear(MyOvmsServerV2Modifier) |
+    StandardMetrics.ms_v_pos_gpssq->IsModifiedAndClear(MyOvmsServerV2Modifier) |
     StandardMetrics.ms_v_pos_gpsmode->IsModifiedAndClear(MyOvmsServerV2Modifier) |
     StandardMetrics.ms_v_pos_gpshdop->IsModifiedAndClear(MyOvmsServerV2Modifier) |
     StandardMetrics.ms_v_pos_satcount->IsModifiedAndClear(MyOvmsServerV2Modifier) |
@@ -1099,10 +1410,7 @@ void OvmsServerV2::TransmitMsgGPS(bool always)
   if ((!always)&&(!modified)) return;
 
   bool stale =
-    StandardMetrics.ms_v_pos_latitude->IsStale() ||
-    StandardMetrics.ms_v_pos_longitude->IsStale() ||
-    StandardMetrics.ms_v_pos_direction->IsStale() ||
-    StandardMetrics.ms_v_pos_altitude->IsStale();
+    StandardMetrics.ms_v_pos_gpstime->IsStale();
 
   char drivemode[10];
   sprintf(drivemode, "%x", StandardMetrics.ms_v_env_drivemode->AsInt());
@@ -1145,6 +1453,8 @@ void OvmsServerV2::TransmitMsgGPS(bool always)
     << StandardMetrics.ms_v_pos_gpshdop->AsString("0", Native, 1)
     << ","
     << StandardMetrics.ms_v_pos_gpsspeed->AsString("0", units_speed, 1)
+    << ","
+    << StandardMetrics.ms_v_pos_gpssq->AsInt()
     ;
 
   Transmit(buffer.str().c_str());
@@ -1165,61 +1475,128 @@ void OvmsServerV2::TransmitMsgTPMS(bool always)
 
   extram::ostringstream buffer;
 
-  // Transmit new "Y" message:
+  // Helper lambda for validity indicator: -1=undefined, 0=stale, 1=valid
+  auto get_validity = [](OvmsMetric* m) -> int {
+    if (!m || !m->IsDefined()) return -1;
+    if (m->IsStale()) return 0;
+    return 1;
+    };
 
-  int defstale_pressure =
-    StandardMetrics.ms_v_tpms_pressure->IsDefined()
-    ? (StandardMetrics.ms_v_tpms_pressure->IsStale() ? 0 : 1)
-    : -1;
-  int defstale_temp =
-    StandardMetrics.ms_v_tpms_temp->IsDefined()
-    ? (StandardMetrics.ms_v_tpms_temp->IsStale() ? 0 : 1)
-    : -1;
-  int defstale_health =
-    StandardMetrics.ms_v_tpms_health->IsDefined()
-    ? (StandardMetrics.ms_v_tpms_health->IsStale() ? 0 : 1)
-    : -1;
-  int defstale_alert =
-    StandardMetrics.ms_v_tpms_alert->IsDefined()
-    ? (StandardMetrics.ms_v_tpms_alert->IsStale() ? 0 : 1)
-    : -1;
-
+  // Get wheel layout
   std::vector<std::string> wheels;
+  bool uses_mapping = false;
   if (MyVehicleFactory.m_currentvehicle)
+    {
     wheels = MyVehicleFactory.m_currentvehicle->GetTpmsLayout();
+    uses_mapping = MyVehicleFactory.m_currentvehicle->UsesTpmsSensorMapping();
+    }
+  
+  int wheel_count = (int)wheels.size();
 
-  buffer
-    << "MP-0 Y"
-    << wheels.size();
-  for (auto wheel : wheels)
+  // Start Y message with wheel count and names
+  buffer << "MP-0 Y" << wheel_count;
+  for (auto& wheel : wheels)
     {
     buffer << "," << wheel;
     }
-  buffer
-    << ","
-    << StandardMetrics.ms_v_tpms_pressure->GetSize()
-    << (StandardMetrics.ms_v_tpms_pressure->GetSize() ? "," : "")
-    << StandardMetrics.ms_v_tpms_pressure->AsString("", kPa, 1)
-    << "," << defstale_pressure
-    << ","
-    << StandardMetrics.ms_v_tpms_temp->GetSize()
-    << (StandardMetrics.ms_v_tpms_temp->GetSize() ? "," : "")
-    << StandardMetrics.ms_v_tpms_temp->AsString("", Celcius, 1)
-    << "," << defstale_temp
-    << ","
-    << StandardMetrics.ms_v_tpms_health->GetSize()
-    << (StandardMetrics.ms_v_tpms_health->GetSize() ? "," : "")
-    << StandardMetrics.ms_v_tpms_health->AsString("", Percentage, 1)
-    << "," << defstale_health
-    << ","
-    << StandardMetrics.ms_v_tpms_alert->GetSize()
-    << (StandardMetrics.ms_v_tpms_alert->GetSize() ? "," : "")
-    << StandardMetrics.ms_v_tpms_alert->AsString("")
-    << "," << defstale_alert
-    ;
+
+  // Pressure section
+  int p_validity = get_validity(StandardMetrics.ms_v_tpms_pressure);
+  if (p_validity == -1)
+    {
+    buffer << ",0,-1";
+    }
+  else
+    {
+    auto pressure = StandardMetrics.ms_v_tpms_pressure->AsVector();
+    buffer << "," << pressure.size();
+    for (size_t i = 0; i < pressure.size(); i++)
+      {
+      if (!std::isnan(pressure[i]))
+        buffer << "," << std::fixed << std::setprecision(1) << pressure[i];
+      else
+        buffer << ",";
+      }
+    buffer << "," << p_validity;
+    }
+
+  // Temperature section
+  int t_validity = get_validity(StandardMetrics.ms_v_tpms_temp);
+  if (t_validity == -1)
+    {
+    buffer << ",0,-1";
+    }
+  else
+    {
+    auto temp = StandardMetrics.ms_v_tpms_temp->AsVector();
+    buffer << "," << temp.size();
+    for (size_t i = 0; i < temp.size(); i++)
+      {
+      if (!std::isnan(temp[i]))
+        buffer << "," << std::fixed << std::setprecision(1) << temp[i];
+      else
+        buffer << ",";
+      }
+    buffer << "," << t_validity;
+    }
+
+  // Health section
+  int h_validity = get_validity(StandardMetrics.ms_v_tpms_health);
+  if (h_validity == -1)
+    {
+    buffer << ",0,-1";
+    }
+  else
+    {
+    auto health = StandardMetrics.ms_v_tpms_health->AsVector();
+    buffer << "," << health.size();
+    for (size_t i = 0; i < health.size(); i++)
+      {
+      if (!std::isnan(health[i]))
+        buffer << "," << std::fixed << std::setprecision(1) << health[i];
+      else
+        buffer << ",";
+      }
+    buffer << "," << h_validity;
+    }
+
+  // Alert section
+  int a_validity = get_validity(StandardMetrics.ms_v_tpms_alert);
+  if (a_validity == -1)
+    {
+    buffer << ",0,-1";
+    }
+  else
+    {
+    auto alert = StandardMetrics.ms_v_tpms_alert->AsVector();
+    buffer << "," << alert.size();
+    for (size_t i = 0; i < alert.size(); i++)
+      {
+      buffer << "," << alert[i];
+      }
+    buffer << "," << a_validity;
+    }
+
+  // Mapping section
+  if (!uses_mapping || wheel_count == 0)
+    {
+    buffer << ",0,-1";
+    }
+  else
+    {
+    buffer << "," << wheel_count;
+    for (int i = 0; i < wheel_count; i++)
+      {
+      int map_idx = MyConfig.GetParamValueInt("vehicle", 
+                      std::string("tpms.") + str_tolower(wheels[i]), i);
+      buffer << "," << map_idx;
+      }
+    buffer << ",1";  // mapping is always valid if defined
+    }
+
   Transmit(buffer.str().c_str());
-  
-  // Transmit legacy "W" message (fixed four tyres, only pressures & temperatures):
+
+  // Transmit legacy "W" message (fixed four tyres, only for iOS OVMS app 1.8.6 pressures & temperatures):
 
   bool stale =
     StandardMetrics.ms_v_tpms_pressure->IsStale() ||
@@ -1241,25 +1618,33 @@ void OvmsServerV2::TransmitMsgTPMS(bool always)
   else
     { defstale = 1; }
 
+  auto temp = StandardMetrics.ms_v_tpms_temp->AsVector();
+  if (temp.size() < 4)
+    temp.resize(4);
+  bool ios_tpms_workaround = MyConfig.GetParamValueBool("server.v2", "workaround.ios_tpms_display", true);  // default enabled, effective only for iOS OVMS app 1.8.6
+  int temp_workaround = 1; // workaround value
+  // iOS TPMS display workaround: if no TPMS temperature data available, but pressure is there,
+  // send the temp_workaround values as TPMS temperature, so iOS OVMS app 1.8.6 can at least show pressures. 
+
   buffer.str("");
   buffer.clear();
   buffer
     << "MP-0 W"
     << StandardMetrics.ms_v_tpms_pressure->ElemAsString(MS_V_TPMS_IDX_FR, "0", PSI)
     << ","
-    << StandardMetrics.ms_v_tpms_temp->ElemAsString(MS_V_TPMS_IDX_FR, "0")
+    << (temp[MS_V_TPMS_IDX_FR] > temp_workaround || !ios_tpms_workaround ? temp[MS_V_TPMS_IDX_FR] : temp_workaround)
     << ","
     << StandardMetrics.ms_v_tpms_pressure->ElemAsString(MS_V_TPMS_IDX_RR, "0", PSI)
     << ","
-    << StandardMetrics.ms_v_tpms_temp->ElemAsString(MS_V_TPMS_IDX_RR, "0")
+    << (temp[MS_V_TPMS_IDX_RR] > temp_workaround || !ios_tpms_workaround ? temp[MS_V_TPMS_IDX_RR] : temp_workaround)
     << ","
     << StandardMetrics.ms_v_tpms_pressure->ElemAsString(MS_V_TPMS_IDX_FL, "0", PSI)
     << ","
-    << StandardMetrics.ms_v_tpms_temp->ElemAsString(MS_V_TPMS_IDX_FL, "0")
+    << (temp[MS_V_TPMS_IDX_FL] > temp_workaround || !ios_tpms_workaround ? temp[MS_V_TPMS_IDX_FL] : temp_workaround)
     << ","
     << StandardMetrics.ms_v_tpms_pressure->ElemAsString(MS_V_TPMS_IDX_RL, "0", PSI)
     << ","
-    << StandardMetrics.ms_v_tpms_temp->ElemAsString(MS_V_TPMS_IDX_RL, "0")
+    << (temp[MS_V_TPMS_IDX_RL] > temp_workaround || !ios_tpms_workaround ? temp[MS_V_TPMS_IDX_RL] : temp_workaround)
     << ","
     << defstale
     ;
@@ -1268,36 +1653,57 @@ void OvmsServerV2::TransmitMsgTPMS(bool always)
 
 void OvmsServerV2::TransmitMsgFirmware(bool always)
   {
+  // As the signal quality is the only fast changing metric here, and will normally
+  // change continuously +/- 2 even while parking, we check this for an actual value
+  // difference > 2 to the last transmission, so we don't need to retransmit the
+  // -now- comparably huge static info contained here on every signal level change.
+  // TODO: move dynamic network status infos into another message (needs App updates)
+  static int last_m_net_sq = 0;
+  int curr_m_net_sq = StandardMetrics.ms_m_net_sq->AsInt(0, sq);
+
   m_now_firmware = false;
 
   bool modified =
     StandardMetrics.ms_m_version->IsModifiedAndClear(MyOvmsServerV2Modifier) |
     StandardMetrics.ms_v_vin->IsModifiedAndClear(MyOvmsServerV2Modifier) |
-    StandardMetrics.ms_m_net_sq->IsModifiedAndClear(MyOvmsServerV2Modifier) |
+    (std::abs(curr_m_net_sq - last_m_net_sq) > 2) |
     StandardMetrics.ms_v_type->IsModifiedAndClear(MyOvmsServerV2Modifier) |
     StandardMetrics.ms_m_net_provider->IsModifiedAndClear(MyOvmsServerV2Modifier) |
     StandardMetrics.ms_v_env_service_range->IsModifiedAndClear(MyOvmsServerV2Modifier) |
-    StandardMetrics.ms_v_env_service_time->IsModifiedAndClear(MyOvmsServerV2Modifier);
+    StandardMetrics.ms_v_env_service_time->IsModifiedAndClear(MyOvmsServerV2Modifier) |
+    StandardMetrics.ms_m_hardware->IsModifiedAndClear(MyOvmsServerV2Modifier) |
+    StandardMetrics.ms_m_net_mdm_mode->IsModifiedAndClear(MyOvmsServerV2Modifier) |
+    StandardMetrics.ms_m_net_type->IsModifiedAndClear(MyOvmsServerV2Modifier);
 
   // Quick exit if nothing modified
   if ((!always)&&(!modified)) return;
 
+  last_m_net_sq = curr_m_net_sq;
+
   extram::ostringstream buffer;
   buffer
     << "MP-0 F"
-    << StandardMetrics.ms_m_version->AsString("")
+    << mp_encode(StandardMetrics.ms_m_version->AsString(""))
     << ","
-    << StandardMetrics.ms_v_vin->AsString("")
+    << mp_encode(StandardMetrics.ms_v_vin->AsString(""))
     << ","
     << StandardMetrics.ms_m_net_sq->AsString("0",sq)
-    << ",1,"
+    << ","
+    << MyConfig.GetParamValue("vehicle", "canwrite", "0")
+    << ","
     << StandardMetrics.ms_v_type->AsString("")
     << ","
-    << StandardMetrics.ms_m_net_provider->AsString("")
+    << mp_encode(StandardMetrics.ms_m_net_provider->AsString(""))
     << ","
     << StandardMetrics.ms_v_env_service_range->AsString("-1", Kilometers, 0)
     << ","
     << StandardMetrics.ms_v_env_service_time->AsString("-1", Seconds, 0)
+    << ","
+    << mp_encode(StandardMetrics.ms_m_hardware->AsString(""))
+    << ","
+    << mp_encode(StandardMetrics.ms_m_net_mdm_mode->AsString(""))
+    << ","
+    << mp_encode(StandardMetrics.ms_m_net_type->AsString(""))
     ;
 
   Transmit(buffer.str().c_str());
@@ -1496,10 +1902,16 @@ void OvmsServerV2::TransmitNotifyInfo()
     extram::ostringstream buffer;
     buffer
       << "MP-0 PI"
-      << mp_encode(e->GetValue());
-    Transmit(buffer.str().c_str());
-
-    info->MarkRead(MyOvmsServerV2Reader, e);
+      << mp_encode(e->GetValue(), m_legacy_field_enc);
+    if (Transmit(buffer.str().c_str()))
+      {
+      info->MarkRead(MyOvmsServerV2Reader, e);
+      }
+    else
+      {
+      m_pending_notify_info = true;
+      return;
+      }
     }
   }
 
@@ -1521,9 +1933,15 @@ void OvmsServerV2::TransmitNotifyError()
     buffer
       << "MP-0 PE"
       << e->GetValue(); // no mp_encode; payload structure "<vehicletype>,<errorcode>,<errordata>"
-    Transmit(buffer.str().c_str());
-
-    alert->MarkRead(MyOvmsServerV2Reader, e);
+    if (Transmit(buffer.str().c_str()))
+      {
+      alert->MarkRead(MyOvmsServerV2Reader, e);
+      }
+    else
+      {
+      m_pending_notify_error = true;
+      return;
+      }
     }
   }
 
@@ -1544,10 +1962,16 @@ void OvmsServerV2::TransmitNotifyAlert()
     extram::ostringstream buffer;
     buffer
       << "MP-0 PA"
-      << mp_encode(e->GetValue());
-    Transmit(buffer.str().c_str());
-
-    alert->MarkRead(MyOvmsServerV2Reader, e);
+      << mp_encode(e->GetValue(), m_legacy_field_enc);
+    if (Transmit(buffer.str().c_str()))
+      {
+      alert->MarkRead(MyOvmsServerV2Reader, e);
+      }
+    else
+      {
+      m_pending_notify_alert = true;
+      return;
+      }
     }
   }
 
@@ -1591,7 +2015,13 @@ void OvmsServerV2::TransmitNotifyData()
       << -((int)(now - e->m_created) / 1000)
       << ","
       << msg;
-    Transmit(buffer.str().c_str());
+    if (!Transmit(buffer.str().c_str()))
+      {
+      m_pending_notify_data = true;
+      m_pending_notify_data_last = 0;
+      return;
+      }
+
     m_pending_notify_data_last = e->m_id;
 
     // be nice to other tasks, the network & the server:
@@ -1600,7 +2030,7 @@ void OvmsServerV2::TransmitNotifyData()
     size += buffer.str().size();
     if (now - starttime >= 300 || cnt == 5 || size >= 4000)
       {
-      ESP_LOGD(TAG, "TransmitNotifyData: used %d ms for %d records, %u bytes", now - starttime, cnt, size);
+      ESP_LOGD(TAG, "TransmitNotifyData: used %" PRId32 " ms for %d records, %u bytes", now - starttime, cnt, size);
       return;
       }
     }
@@ -1626,6 +2056,14 @@ void OvmsServerV2::MetricModified(OvmsMetric* metric)
   if (StandardMetrics.ms_s_v2_peers->AsInt() == 0)
     return;
 
+  if ((metric == StandardMetrics.ms_v_vin)||
+      (metric == StandardMetrics.ms_v_type)||
+      (metric == StandardMetrics.ms_m_net_provider)||
+      (metric == StandardMetrics.ms_m_hardware))
+    {
+    m_now_firmware = true;
+    }
+
   if ((metric == StandardMetrics.ms_v_charge_climit)||
       (metric == StandardMetrics.ms_v_charge_limit_range)||
       (metric == StandardMetrics.ms_v_charge_limit_soc)||
@@ -1635,6 +2073,7 @@ void OvmsServerV2::MetricModified(OvmsMetric* metric)
       (metric == StandardMetrics.ms_v_charge_inprogress)||
       (metric == StandardMetrics.ms_v_env_cooling)||
       (metric == StandardMetrics.ms_v_bat_cac)||
+      (metric == StandardMetrics.ms_v_bat_capacity)||
       (metric == StandardMetrics.ms_v_bat_soh))
     {
     m_now_stat = true;
@@ -1674,10 +2113,26 @@ void OvmsServerV2::MetricModified(OvmsMetric* metric)
     {
     m_now_tpms = true;
     }
+    
+  if ((metric == StandardMetrics.ms_v_gen_climit)||
+      (metric == StandardMetrics.ms_v_gen_limit_range)||
+      (metric == StandardMetrics.ms_v_gen_limit_soc)||
+      (metric == StandardMetrics.ms_v_gen_state)||
+      (metric == StandardMetrics.ms_v_gen_substate)||
+      (metric == StandardMetrics.ms_v_gen_mode)||
+      (metric == StandardMetrics.ms_v_gen_inprogress))
+    {
+    m_now_gen = true;
+    }
   }
 
 bool OvmsServerV2::NotificationFilter(OvmsNotifyType* type, const char* subtype)
   {
+  // Filter our own auth failure notifications (queued entries would be sent after fixing the credentials):
+  if (subtype && strcmp(subtype, "server.v2.auth.failure") == 0)
+    return false;
+
+  // Accept these notifications types:
   if (strcmp(type->m_name, "info") == 0 ||
       strcmp(type->m_name, "error") == 0 ||
       strcmp(type->m_name, "alert") == 0 ||
@@ -1692,47 +2147,50 @@ bool OvmsServerV2::IncomingNotification(OvmsNotifyType* type, OvmsNotifyEntry* e
   if (strcmp(type->m_name,"info")==0)
     {
     // Info notifications
-    if (!StandardMetrics.ms_s_v2_connected->AsBool())
+    if (!StandardMetrics.ms_s_v2_connected->AsBool() || m_ota_paused)
       {
       m_pending_notify_info = true;
-      return false; // No connection, so leave it queued for when we do
+      return false; // No connection or paused for OTA, so leave it queued
       }
     extram::ostringstream buffer;
     buffer
       << "MP-0 PI"
-      << mp_encode(entry->GetValue());
-    Transmit(buffer.str().c_str());
-    return true; // Mark it as read, as we've managed to send it
+      << mp_encode(entry->GetValue(), m_legacy_field_enc);
+    bool txok = Transmit(buffer.str().c_str(), 0);
+    if (!txok) m_pending_notify_info = true;
+    return txok; // Mark it as read if we've managed to send it
     }
   else if (strcmp(type->m_name,"error")==0)
     {
     // Error notification
-    if (!StandardMetrics.ms_s_v2_connected->AsBool())
+    if (!StandardMetrics.ms_s_v2_connected->AsBool() || m_ota_paused)
       {
       m_pending_notify_error = true;
-      return false; // No connection, so leave it queued for when we do
+      return false; // No connection or paused for OTA, so leave it queued
       }
     extram::ostringstream buffer;
     buffer
       << "MP-0 PE"
       << entry->GetValue(); // no mp_encode; payload structure "<vehicletype>,<errorcode>,<errordata>"
-    Transmit(buffer.str().c_str());
-    return true; // Mark it as read, as we've managed to send it
+    bool txok = Transmit(buffer.str().c_str(), 0);
+    if (!txok) m_pending_notify_error = true;
+    return txok; // Mark it as read if we've managed to send it
     }
   else if (strcmp(type->m_name,"alert")==0)
     {
     // Alert notifications
-    if (!StandardMetrics.ms_s_v2_connected->AsBool())
+    if (!StandardMetrics.ms_s_v2_connected->AsBool() || m_ota_paused)
       {
       m_pending_notify_alert = true;
-      return false; // No connection, so leave it queued for when we do
+      return false; // No connection or paused for OTA, so leave it queued
       }
     extram::ostringstream buffer;
     buffer
       << "MP-0 PA"
-      << mp_encode(entry->GetValue());
-    Transmit(buffer.str().c_str());
-    return true; // Mark it as read, as we've managed to send it
+      << mp_encode(entry->GetValue(), m_legacy_field_enc);
+    bool txok = Transmit(buffer.str().c_str(), 0);
+    if (!txok) m_pending_notify_alert = true;
+    return txok; // Mark it as read if we've managed to send it
     }
   else if (strcmp(type->m_name,"data")==0)
     {
@@ -1749,18 +2207,28 @@ bool OvmsServerV2::IncomingNotification(OvmsNotifyType* type, OvmsNotifyEntry* e
  */
 void OvmsServerV2::EventListener(std::string event, void* data)
   {
-  if (event == "system.modem.received.ussd")
+  if (event == "ota.flash.starting")
+    {
+    m_ota_paused = true;
+    }
+  else if (event == "ota.flash.done" || event == "ota.flash.abort")
+    {
+    m_ota_paused = false;
+    m_last_rx = monotonictime;
+    m_probe_sent = false;
+    }
+  else if (event == "system.modem.received.ussd")
     {
     // forward USSD response to server:
     std::string buf = "MP-0 c41,0,";
-    buf.append(mp_encode(std::string((char*) data)));
+    buf.append(mp_encode(std::string((char*) data), m_legacy_field_enc));
     Transmit(buf);
     }
   else if (event == "config.changed" || event == "config.mounted")
     {
     ConfigChanged((OvmsConfigParam*) data);
     }
-  else if (event == "location.alert.flatbed.moved")
+  else if (event == "location.alert.flatbed.moved" || event == "location.alert.valet.bounds")
     {
     m_now_gps = true;
     }
@@ -1772,15 +2240,58 @@ void OvmsServerV2::EventListener(std::string event, void* data)
  */
 void OvmsServerV2::ConfigChanged(OvmsConfigParam* param)
   {
+  auto cfglock = MyConfig.Lock();
+
+  // Read new configuration:
   m_streaming = MyConfig.GetParamValueInt("vehicle", "stream", 0);
   m_updatetime_connected = MyConfig.GetParamValueInt("server.v2", "updatetime.connected", 60);
   m_updatetime_idle = MyConfig.GetParamValueInt("server.v2", "updatetime.idle", 600);
+  m_updatetime_probe = MyConfig.GetParamValueInt("server.v2", "updatetime.probe", 60);
+  if (m_updatetime_probe < 10) m_updatetime_probe = 10;
+  m_liveness_enabled = MyConfig.GetParamValueBool("server.v2", "liveness.enabled", false);
+  m_legacy_field_enc = MyConfig.GetParamValueBool("server.v2", "workaround.legacy_field_enc", false);
+
+  if (!param) return;
+
+  // Check for changes that need a reconnect:
+  bool do_reconnect = false;
+  if (param->GetName() == "server.v2")
+    {
+    if (param->GetValue("server") != m_server ||
+        param->GetValue("port") != m_port ||
+        param->GetValueBool("tls") != m_tls ||
+        param->GetValueBool("paranoid") != m_paranoid)
+      {
+      do_reconnect = true;
+      }
+    }
+  else if (param->GetName() == "vehicle")
+    {
+    if (param->GetValue("id") != m_vehicleid)
+      {
+      do_reconnect = true;
+      }
+    }
+  else if (param->GetName() == "password")
+    {
+    if (param->GetValue("server.v2") != m_password)
+      {
+      do_reconnect = true;
+      }
+    }
+
+  if (do_reconnect && (m_mgconn || m_connretry < 0))
+    {
+    Reconnect(2);
+    SetStatus("Server/credentials changed, reconnecting...", false, WaitReconnect);
+    m_auth_errcnt = 0;
+    }
   }
 
 void OvmsServerV2::NetUp(std::string event, void* data)
   {
   // workaround for wifi AP mode startup (manager up before interface)
-  if ( (m_mgconn == NULL) && MyNetManager.MongooseRunning() )
+  if ((m_mgconn == NULL) && MyNetManager.MongooseRunning() && (m_connretry >= 0))
     {
     SetStatus("Network is up, so attempt network connection", false, ConnectWait);
     m_connretry = 2;
@@ -1793,14 +2304,16 @@ void OvmsServerV2::NetDown(std::string event, void* data)
 
 void OvmsServerV2::NetReconfigured(std::string event, void* data)
   {
-  ESP_LOGI(TAG, "Network was reconfigured: disconnect, and reconnect in 10 seconds");
-  SetStatus("Network was reconfigured: disconnect, and reconnect in 10 seconds", false, ConnectWait);
-  Reconnect(10);
+  if (m_connretry >= 0)
+    {
+    SetStatus("Network was reconfigured: disconnect and reconnect", false, ConnectWait);
+    Reconnect(3);
+    }
   }
 
 void OvmsServerV2::NetmanInit(std::string event, void* data)
   {
-  if ((m_mgconn == NULL)&&(MyNetManager.m_connected_any))
+  if ((m_mgconn == NULL) && (MyNetManager.m_connected_any) && (m_connretry >= 0))
     {
     SetStatus("Network is up, so attempt network connection", false, ConnectWait);
     m_connretry = 2;
@@ -1813,6 +2326,70 @@ void OvmsServerV2::NetmanStop(std::string event, void* data)
     {
     SetStatus("Network is down, so disconnect network connection", false, WaitNetwork);
     Disconnect();
+    }
+  }
+
+void OvmsServerV2::LivenessCheck()
+  {
+  if (m_ota_paused || !MyNetManager.m_connected_any || m_connretry < 0)
+    return;
+
+  const bool connected = (m_mgconn != NULL && StandardMetrics.ms_s_v2_connected->AsBool());
+  const int64_t now = monotonictime;
+  if (m_last_rx == 0)
+    {
+    if (connected)
+      m_last_rx = now;
+    return;
+    }
+
+  const int64_t silence = now - m_last_rx;
+
+  // check for issue #241 condition:
+  int rxtimeout = MyConfig.GetParamValueInt("server.v2", "timeout.rx", 960);
+  if (rxtimeout != 0)
+    {
+    if (rxtimeout < 120) rxtimeout = 120;
+    if (!m_liveness_enabled && connected && ++m_ping_ticker >= rxtimeout - 60)
+      {
+      // send ping; don't block the events task if the Mongoose task is busy
+      // (e.g. executing a long server command), retry on the next tick:
+      if (Transmit("MP-0 A", pdMS_TO_TICKS(1000)))
+        m_ping_ticker = 0;
+      }
+    else if ((m_liveness_enabled || connected) && silence >= rxtimeout)
+      {
+      ESP_LOGW(TAG, "Detected stale connection (issue #241), restarting network");
+      SetStatus("Restarting network", false, WaitNetwork);
+      Disconnect();
+      MyNetManager.RestartNetwork();
+      return;
+      }
+    }
+
+  if (!m_liveness_enabled || !connected)
+    return;
+
+  if (silence < m_updatetime_probe)
+    {
+    m_probe_sent = false;
+    return;
+    }
+
+  if (!m_probe_sent)
+    {
+    ESP_LOGV(TAG, "No inbound V2 traffic for %llds, sending ping", (long long)silence);
+    if (Transmit("MP-0 A", pdMS_TO_TICKS(1000)))
+      m_probe_sent = true;
+    return;
+    }
+
+  if (silence >= (m_updatetime_probe + 30))
+    {
+    ESP_LOGE(TAG, "OVMS V2 liveness timeout after %llds with no inbound traffic, reconnecting",
+             (long long)silence);
+    Reconnect(30);
+    SetStatus("Liveness timeout, reconnecting", true, WaitReconnect);
     }
   }
 
@@ -1831,35 +2408,34 @@ void OvmsServerV2::Ticker1(std::string event, void* data)
       }
     }
 
-  if ((!MyNetManager.m_connected_any) && (m_state != WaitNetwork))
+  if ((!MyNetManager.m_connected_any) && (m_state != WaitNetwork) && (m_connretry >= 0))
     {
     m_connretry = 0;
     SetStatus("Server is ready to start", false, WaitNetwork);
     }
 
+  LivenessCheck();
+
   if (StandardMetrics.ms_s_v2_connected->AsBool())
     {
-    // check for issue #241 condition:
-    if (esp_log_timestamp() - m_lastrx_time > MyConfig.GetParamValueInt("server.v2", "timeout.rx", 960) * 1000)
-      {
-      ESP_LOGW(TAG, "Detected stale connection (issue #241), restarting network");
-      MyNetManager.RestartNetwork();
+    if (m_ota_paused)
       return;
-      }
+
+    uint32_t now = monotonictime;
 
     // Periodic transmission of metrics
     bool caron = StandardMetrics.ms_v_env_on->AsBool();
-    int now = StandardMetrics.ms_m_monotonic->AsInt();
     int next = (m_peers==0) ? m_updatetime_idle : m_updatetime_connected;
     if ((m_lasttx==0)||(now>(m_lasttx+next)))
       {
-      TransmitMsgStat(true);          // Send always, periodically
+      TransmitMsgStat(true);          // Send always, periodically         
       TransmitMsgEnvironment(true);   // Send always, periodically
       TransmitMsgGPS(m_lasttx==0);
       TransmitMsgGroup(m_lasttx==0);
       TransmitMsgTPMS(m_lasttx==0);
       TransmitMsgFirmware(m_lasttx==0);
       TransmitMsgCapabilities(m_lasttx==0);
+      if (StandardMetrics.ms_v_gen_current->AsFloat() > 0) TransmitMsgGen(true); 
       m_lasttx = m_lasttx_stream = now;
       }
     else if (m_streaming && caron && m_peers && now > m_lasttx_stream+m_streaming)
@@ -1869,6 +2445,7 @@ void OvmsServerV2::Ticker1(std::string event, void* data)
       }
 
     if (m_now_stat) TransmitMsgStat();
+    if (m_now_gen) TransmitMsgGen();
     if (m_now_environment) TransmitMsgEnvironment();
     if (m_now_gps) TransmitMsgGPS();
     if (m_now_group) TransmitMsgGroup();
@@ -1894,6 +2471,25 @@ void OvmsServerV2::Ticker1(std::string event, void* data)
     }
   }
 
+void OvmsServerV2::RequestUpdate(bool txall)
+  {
+  if (txall)
+    {
+    m_lasttx = 0;
+    }
+  else
+    {
+    m_now_stat = true;
+    m_now_gen = true;
+    m_now_gps = true;
+    m_now_tpms = true;
+    m_now_firmware = true;
+    m_now_environment = true;
+    m_now_capabilities = true;
+    m_now_group = true;
+    }
+  }
+
 OvmsServerV2::OvmsServerV2(const char* name)
   : OvmsServer(name)
   {
@@ -1904,8 +2500,13 @@ OvmsServerV2::OvmsServerV2(const char* name)
     }
 
   m_buffer = new OvmsBuffer(1024);
+  m_state = Undefined;
+  m_last_rx = 0;
+  m_connected_since = 0;
+  m_probe_sent = false;
   SetStatus("Server has been started", false, WaitNetwork);
   m_now_stat = false;
+  m_now_gen = false;
   m_now_gps = false;
   m_now_tpms = false;
   m_now_firmware = false;
@@ -1915,10 +2516,14 @@ OvmsServerV2::OvmsServerV2(const char* name)
   m_streaming = 0;
   m_updatetime_idle = 600;
   m_updatetime_connected = 60;
+  m_updatetime_probe = 60;
+  m_legacy_field_enc = false;
+  m_liveness_enabled = false;
   m_lasttx = 0;
   m_lasttx_stream = 0;
   m_peers = 0;
   m_connretry = 0;
+  m_auth_errcnt = 0;
   m_mgconn = NULL;
 
   m_pending_notify_info = false;
@@ -1927,6 +2532,7 @@ OvmsServerV2::OvmsServerV2(const char* name)
   m_pending_notify_data = false;
   m_pending_notify_data_last = 0;
   m_pending_notify_data_retransmit = 0;
+  m_ota_paused = false;
 
   if (MyConfig.GetParamValue("vehicle", "units.distance").compare("M") == 0)
     m_units_distance = Miles;
@@ -1942,12 +2548,12 @@ OvmsServerV2::OvmsServerV2(const char* name)
 
   if (MyOvmsServerV2Reader == 0)
     {
-    MyOvmsServerV2Reader = MyNotify.RegisterReader("ovmsv2", COMMAND_RESULT_NORMAL, std::bind(OvmsServerV2ReaderCallback, _1, _2),
+    MyOvmsServerV2Reader = MyNotify.RegisterReader("ovmsv2", COMMAND_RESULT_VERBOSE, std::bind(OvmsServerV2ReaderCallback, _1, _2),
                                                    true, std::bind(OvmsServerV2ReaderFilterCallback, _1, _2));
     }
   else
     {
-    MyNotify.RegisterReader(MyOvmsServerV2Reader, "ovmsv2", COMMAND_RESULT_NORMAL, std::bind(OvmsServerV2ReaderCallback, _1, _2),
+    MyNotify.RegisterReader(MyOvmsServerV2Reader, "ovmsv2", COMMAND_RESULT_VERBOSE, std::bind(OvmsServerV2ReaderCallback, _1, _2),
                             true, std::bind(OvmsServerV2ReaderFilterCallback, _1, _2));
     }
 
@@ -1962,6 +2568,10 @@ OvmsServerV2::OvmsServerV2(const char* name)
   MyEvents.RegisterEvent(TAG,"config.changed", std::bind(&OvmsServerV2::EventListener, this, _1, _2));
   MyEvents.RegisterEvent(TAG,"config.mounted", std::bind(&OvmsServerV2::EventListener, this, _1, _2));
   MyEvents.RegisterEvent(TAG,"location.alert.flatbed.moved", std::bind(&OvmsServerV2::EventListener, this, _1, _2));
+  MyEvents.RegisterEvent(TAG,"location.alert.valet.bounds", std::bind(&OvmsServerV2::EventListener, this, _1, _2));
+  MyEvents.RegisterEvent(TAG,"ota.flash.starting", std::bind(&OvmsServerV2::EventListener, this, _1, _2));
+  MyEvents.RegisterEvent(TAG,"ota.flash.done", std::bind(&OvmsServerV2::EventListener, this, _1, _2));
+  MyEvents.RegisterEvent(TAG,"ota.flash.abort", std::bind(&OvmsServerV2::EventListener, this, _1, _2));
 
   // read config:
   ConfigChanged(NULL);
@@ -1977,12 +2587,22 @@ OvmsServerV2::~OvmsServerV2()
   MyMetrics.DeregisterListener(TAG);
   MyEvents.DeregisterEvent(TAG);
   MyNotify.ClearReader(MyOvmsServerV2Reader);
+  SetStatus("Stopped", false, Disconnected);
   Disconnect();
   if (m_buffer)
     {
     delete m_buffer;
     m_buffer = NULL;
     }
+#ifdef CONFIG_OVMS_SC_JAVASCRIPT_DUKTAPE
+  while (!m_duktape_jobs.empty())
+    {
+    // delete back to front to minimize potential completion waits
+    auto job = m_duktape_jobs.back();
+    m_duktape_jobs.pop_back();
+    delete job;
+    }
+#endif
   MyEvents.SignalEvent("server.v2.stopped", NULL);
   }
 
@@ -2011,6 +2631,10 @@ void ovmsv2_start(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc,
     writer->puts("Launching OVMS Server V2 connection (oscv2)");
     MyOvmsServerV2 = new OvmsServerV2("oscv2");
     }
+  else
+    {
+    writer->puts("OVMS v2 server has already been started");
+    }
   }
 
 void ovmsv2_stop(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc, const char* const* argv)
@@ -2018,8 +2642,13 @@ void ovmsv2_stop(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc, 
   if (MyOvmsServerV2 != NULL)
     {
     writer->puts("Stopping OVMS Server V2 connection (oscv2)");
-    delete MyOvmsServerV2;
+    OvmsServerV2 *instance = MyOvmsServerV2;
     MyOvmsServerV2 = NULL;
+    delete instance;
+    }
+  else
+    {
+    writer->puts("OVMS v2 server has not been started");
     }
   }
 
@@ -2059,6 +2688,31 @@ void ovmsv2_status(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc
         break;
       }
     writer->printf("       %s\n",MyOvmsServerV2->m_status.c_str());
+    if (MyOvmsServerV2->m_connected_since > 0)
+      {
+      writer->printf("       Connected since: %llds ago\n",
+                     (long long)(monotonictime - MyOvmsServerV2->m_connected_since));
+      }
+    if (MyOvmsServerV2->m_last_rx > 0)
+      {
+      writer->printf("       Last RX: %llds ago\n",
+                     (long long)(monotonictime - MyOvmsServerV2->m_last_rx));
+      }
+    }
+  }
+
+void ovmsv2_update(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc, const char* const* argv)
+  {
+  if (MyOvmsServerV2 == NULL)
+    {
+    writer->puts("ERROR: OVMS v2 server has not been started");
+    }
+  else
+    {
+    bool txall = (strcmp(cmd->GetName(), "all") == 0);
+    MyOvmsServerV2->RequestUpdate(txall);
+    writer->printf("Server V2 data update for %s metrics has been scheduled\n",
+      txall ? "all" : "modified");
     }
   }
 
@@ -2073,6 +2727,10 @@ OvmsServerV2Init::OvmsServerV2Init()
   cmd_v2->RegisterCommand("start","Start an OVMS V2 Server Connection",ovmsv2_start);
   cmd_v2->RegisterCommand("stop","Stop an OVMS V2 Server Connection",ovmsv2_stop);
   cmd_v2->RegisterCommand("status","Show OVMS V2 Server connection status",ovmsv2_status);
+
+  OvmsCommand* cmd_update = cmd_v2->RegisterCommand("update", "Request OVMS V2 Server data update", ovmsv2_update);
+  cmd_update->RegisterCommand("all", "Transmit all metrics covered by v2 protocol", ovmsv2_update);
+  cmd_update->RegisterCommand("modified", "Transmit modified metrics only", ovmsv2_update);
 
   MyConfig.RegisterParam("server.v2", "V2 Server Configuration", true, true);
   // Our instances:

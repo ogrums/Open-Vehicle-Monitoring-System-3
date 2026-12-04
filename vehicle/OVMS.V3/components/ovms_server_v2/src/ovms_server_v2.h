@@ -43,11 +43,10 @@
 #include "crypt_md5.h"
 #include "ovms_metrics.h"
 #include "ovms_notify.h"
-#include "ovms_mutex.h"
 
 #define OVMS_PROTOCOL_V2_TOKENSIZE 22
 
-class OvmsServerV2 : public OvmsServer
+class OvmsServerV2 : public OvmsServer, MongooseClient
   {
   public:
     OvmsServerV2(const char* name);
@@ -57,17 +56,20 @@ class OvmsServerV2 : public OvmsServer
     virtual void SetPowerMode(PowerMode powermode);
     void Connect();
     void SendLogin(struct mg_connection *nc);
+    void HandleClose(struct mg_connection *nc);
     void Disconnect();
     void Reconnect(int connretry);
     size_t IncomingData(uint8_t* data, size_t len);
+    void NoteReceive();
 
   protected:
     void ProcessServerMsg();
     void ProcessCommand(const char* payload);
-    void Transmit(const std::string& message);
+    bool Transmit(const std::string& message, TickType_t timeout=portMAX_DELAY);
 
   protected:
     void TransmitMsgStat(bool always = false);
+    void TransmitMsgGen(bool always = false);
     void TransmitMsgGPS(bool always = false);
     void TransmitMsgTPMS(bool always = false);
     void TransmitMsgFirmware(bool always = false);
@@ -94,6 +96,8 @@ class OvmsServerV2 : public OvmsServer
     void NetmanInit(std::string event, void* data);
     void NetmanStop(std::string event, void* data);
     void Ticker1(std::string event, void* data);
+    void LivenessCheck();
+    void RequestUpdate(bool txall);
 
   public:
     enum State
@@ -109,12 +113,14 @@ class OvmsServerV2 : public OvmsServer
       };
     State m_state;
     std::string m_status;
+    int64_t m_last_rx;
+    int64_t m_connected_since;
     void SetStatus(const char* status, bool fault=false, State newstate=Undefined);
 
   public:
     struct mg_connection *m_mgconn;
-    OvmsMutex m_mgconn_mutex;
     int m_connretry;
+    int m_auth_errcnt;
     bool m_loggedin;
 
   protected:
@@ -138,6 +144,7 @@ class OvmsServerV2 : public OvmsServer
     bool m_ptoken_ready;
 
     bool m_now_stat;
+    bool m_now_gen;
     bool m_now_gps;
     bool m_now_tpms;
     bool m_now_firmware;
@@ -148,10 +155,14 @@ class OvmsServerV2 : public OvmsServer
     int m_streaming;
     int m_updatetime_idle;
     int m_updatetime_connected;
+    int m_updatetime_probe;
+    bool m_legacy_field_enc;
+    bool m_liveness_enabled;
+    bool m_probe_sent;
 
-    uint32_t m_lastrx_time = 0;
-    int m_lasttx = 0;
-    int m_lasttx_stream = 0;
+    int m_ping_ticker = 0;
+    uint32_t m_lasttx = 0;
+    uint32_t m_lasttx_stream = 0;
     int m_peers = 0;
 
     bool m_pending_notify_info;
@@ -160,6 +171,14 @@ class OvmsServerV2 : public OvmsServer
     bool m_pending_notify_data;
     uint32_t m_pending_notify_data_last;
     int m_pending_notify_data_retransmit;
+    bool m_ota_paused;
+
+#ifdef CONFIG_OVMS_SC_JAVASCRIPT_DUKTAPE
+  public:
+    void CheckDuktapeJobsCompleted();
+  private:
+    std::list<DuktapeEvalJob*> m_duktape_jobs;
+#endif
   };
 
 class OvmsServerV2Init

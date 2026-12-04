@@ -185,12 +185,17 @@ This message is sent <cartoserver> "C", or <servertoapp> "s", and transmits the 
 
 <data> is comma-separated list of:
 
-* Car firmware version
-* Car VIN
-* GSM signal level
+* OVMS firmware version
+* VIN (vehicle identification number)
+* Current network signal quality (Wifi / GSM, in SQ units)
 * Write-enabled firmware (0=read-only, 1=write-enabled)
-* Car type (TR=Tesla Roadster, others may follow)
-* GSM lock
+* Vehicle type code (e.g. ``TR`` = Tesla Roadster, see command output ``vehicle list``)
+* Current network name (Wifi SSID / GSM provider)
+* Distance to next scheduled maintenance/service [km]
+* Time to next scheduled maintenance/service [seconds]
+* OVMS hardware version
+* Cellular connection mode and status [LTE,Online]
+* Network type [wifi,modem,none]
 
 --------------------------------
 Server firmware message 0x66 "f"
@@ -398,6 +403,12 @@ This message is sent <cartoserver> "C", or <servertoapp> "s", and transmits the 
 * Battery SOH (state of health) (%)
 * Charge power input (kW)
 * Charger efficiency (%)
+* Battery current (A)
+* Battery ideal range gain/loss speed (mph/kph, gain=positive)
+* Energy sum for running charge (kWh)
+* Energy drawn from grid during running session (kWh)
+* Main battery usable capacity (kWh)
+* Date & time of last charge end (seconds)
 
 --------------------------------
 Car update time message 0x53 "T"
@@ -433,6 +444,7 @@ This message is sent <cartoserver> "C" and transmits the last known location of 
 * GPS satellite count
 * GPS HDOP (see below)
 * GPS speed (in distance units per hour)
+* GPS signal quality (%)
 
 **GPS mode indicator**: this shows the NMEA receiver mode. If using the SIM5360 modem for GPS, this 
 is a two character string. The first character represents the GPS receiver mode, the second the GLONASS 
@@ -456,6 +468,11 @@ The lower the value, the higher the precision. Values up to 2 mean high precisio
 If the value is higher than 20, coordinates may be off by 300 meters from the actual position.
 
 See https://en.wikipedia.org/wiki/Dilution_of_precision_(navigation) for further details.
+
+**GPS signal quality**: this is a normalized quality / reliability level (0…100%) derived from lock
+status, satellite count and HDOP (if available). Levels below 30% mean the position should not be
+depended on, from 50% up mean good, from 80% up excellent.
+
 
 ---------------------------------
 Car Capabilities message 0x56 "V"
@@ -491,6 +508,46 @@ This message is sent <cartoserver> "C", or <servertoapp> "s", and transmits the 
 * rear-left wheel temperature (celcius)
 * Stale TPMS indicator (-1=none, 0=stale, >0 ok)
 
+
+---------------------------------
+Car export power message 0x58 "X"
+---------------------------------
+
+.. note:: The message code has previously been "G". It's been changed to "X" for firmware release
+  3.3.005 to avoid conflict with the <apptoserver> group subscription message code.
+
+This message is sent <cartoserver> "C", or <servertoapp> "s" and transmits "v.g" metrics from the vehicle.
+
+<data> is comma-separated list of:
+
+* v.g.generating (1 = currently delivering power)
+* v.g.pilot (1 = pilot present)
+* v.g.voltage (in V)
+* v.g.current (in A)
+* v.g.power (in kW)
+* v.g.efficiency (in %)
+* v.g.type (eg "chademo")
+* v.g.state (eg "exporting")
+* v.g.substate (eg "onrequest")
+* v.g.mode (eg "standard")
+* v.g.climit (in A)
+* v.g.limit.range (in km)
+* v.g.limit.soc (in %)
+* v.g.kwh (in kWh)
+* v.g.kwh.grid (in kWh)
+* v.g.kwh.grid.total (in kWh)
+* v.g.time (in s)
+* v.g.timermode (1 = generator timer enabled)
+* v.g.timerstart 
+* v.g.duration.empty (in min)
+* v.g.duration.range (in min)
+* v.g.duration.soc (in min)
+* v.g.temp (in deg C)
+* v.g.timestamp (in seconds)
+
+Refer https://docs.openvehicles.com/en/latest/userguide/metrics.html
+
+
 -------------------------
 Car TPMS message 0x59 "Y"
 -------------------------
@@ -513,9 +570,16 @@ This message is sent <cartoserver> "C", or <servertoapp> "s", and transmits the 
 * number of defined alert levels
 * list of defined alert levels (0=none, 1=warning, 2=alert)
 * alert levels validity indicator (-1=undefined, 0=stale, 1=valid)
+* number of defined wheel sensor mappings
+* list of defined wheel sensor indices (0…<number_wheels-1>)
+* wheel sensor mapping validity indicator (-1=undefined/not used, 1=valid)
 
 .. note:: Pressures are transported in kPa now instead of the former PSI.
   To convert to PSI, multiply by 0.14503773773020923.
+
+.. note:: The wheel sensor mapping feature has been introduced in version 3.3.006.
+  This is only used by vehicles lacking decodable sensor to wheel association.
+
 
 --------------------------------
 Peer connection message 0x5A "Z"
@@ -530,3 +594,4 @@ Batch client connections do not trigger any peer count change for the car, but t
 <data> is:
 
 * Number of peers connected, expressed as a decimal string
+

@@ -34,9 +34,9 @@ static const char *TAG = "test";
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include <esp_timer.h>
 #include "esp_system.h"
 #include "esp_event.h"
-#include "esp_event_loop.h"
 #include "esp_sleep.h"
 #include "test_framework.h"
 #include "ovms_command.h"
@@ -44,8 +44,12 @@ static const char *TAG = "test";
 #include "ovms_script.h"
 #include "metrics_standard.h"
 #include "ovms_config.h"
+#include "ovms_module.h"
 #include "can.h"
+#include "file_writer.h"
+#if ESP_IDF_VERSION_MAJOR < 4
 #include "strverscmp.h"
+#endif
 
 void test_deepsleep(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc, const char* const* argv)
   {
@@ -169,19 +173,35 @@ void test_watchdog(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc
   writer->puts("Error: We should never get here");
   }
 
+__attribute__((noreturn))
+void test_stackoverflow(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc, const char* const* argv)
+  {
+  if (verbosity >= 2147483647) // Stops rescursive routine critical warning
+    while(true)
+     {;}
+
+  uint8_t data[256];
+  memset(data, verbosity & 255, sizeof data);
+  writer->printf("Stack bytes remaining: %u\n", uxTaskGetStackHighWaterMark(NULL));
+  vTaskDelay(pdMS_TO_TICKS(250));
+  test_stackoverflow(verbosity+1, writer, cmd, argc, argv);
+  // never reached, just to inhibit tail recursion optimization:
+  writer->printf("%x\n", data[0]);
+  }
+
 void test_realloc(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc, const char* const* argv)
   {
   void* buf;
   void *interfere = NULL;
 
   writer->puts("First check heap integrity...");
-  heap_caps_check_integrity_all(true);
+  module_check_heap_integrity(verbosity, writer);
 
   writer->puts("Now allocate 4KB RAM...");
   buf = ExternalRamMalloc(4096);
 
   writer->puts("Check heap integrity...");
-  heap_caps_check_integrity_all(true);
+  module_check_heap_integrity(verbosity, writer);
 
   writer->puts("Now re-allocate bigger, 1,000 times...");
   for (int k=1; k<1001; k++)
@@ -199,7 +219,7 @@ void test_realloc(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc,
     }
 
   writer->puts("Check heap integrity...");
-  heap_caps_check_integrity_all(true);
+  module_check_heap_integrity(verbosity, writer);
 
   writer->puts("Now re-allocate smaller, 1,000 times...");
   for (int k=1001; k>0; k--)
@@ -217,14 +237,82 @@ void test_realloc(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc,
     }
 
   writer->puts("Check heap integrity...");
-  heap_caps_check_integrity_all(true);
+  module_check_heap_integrity(verbosity, writer);
 
   writer->puts("And free the buffer...");
   free(buf);
   if (interfere != NULL) free(interfere);
 
   writer->puts("Final check of heap integrity...");
-  heap_caps_check_integrity_all(true);
+  module_check_heap_integrity(verbosity, writer);
+  }
+
+void test_heapcorruption(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc, const char* const* argv)
+  {
+#ifdef CONFIG_HEAP_POISONING_DISABLED
+  writer->puts("Heap integrity checking disabled.");
+#else
+  // Heap integrity checking works by wrapping each memory allocation block
+  // into head & tail 4 byte canary blocks. To test the detection, we write
+  // beyond an allocated buffer into the tail canary on purpose.
+
+  bool keep = (strcmp(cmd->GetName(), "keep") == 0);
+
+  size_t outbufsize = (verbosity > 4096) ? 4096 : verbosity;
+  char* outbuf = new char[outbufsize];
+  if (!outbuf)
+    {
+    writer->puts("ERROR: out of memory!");
+    return;
+    }
+
+  char *membuf;
+  char bak;
+
+  if (!keep)
+    {
+    writer->puts("Initial check of heap integrity...");
+    if (!module_check_heap_integrity(outbuf, outbufsize))
+      {
+      writer->puts("ABORT -- heap already corrupted:");
+      writer->puts(outbuf);
+      return;
+      }
+    }
+
+  // Simulate out of bounds write:
+  membuf = new char[4];
+  writer->printf("OK, corrupting heap integrity now at address %p, canary %#0x\n", membuf+4, membuf[4]);
+  bak = membuf[4];
+  membuf[4] = 0;
+
+  writer->puts("Check heap integrity...");
+  if (!module_check_heap_integrity(outbuf, outbufsize))
+    {
+    writer->puts("CHECK SUCCEEDED: corruption was detected (expected result):");
+    writer->puts(outbuf);
+    }
+  else
+    {
+    writer->puts("CHECK FAILED: corruption was NOT detected!");
+    }
+
+  if (keep)
+    {
+    writer->puts("Keeping test corruption in place (testing module heap alert).");
+    }
+  else
+    {
+    // Restore canary so free() won't abort():
+    membuf[4] = bak;
+    writer->printf("Restored address %p, canary %#0x\n", membuf+4, membuf[4]);
+    delete [] membuf;
+    }
+
+  delete [] outbuf;
+
+  writer->puts("Done.");
+#endif
   }
 
 void test_spiram(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc, const char* const* argv)
@@ -278,7 +366,7 @@ void test_can(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc, con
 
   for (int k=0;k<frames;k++)
     {
-    frame.MsgID = (rand()%64)+256;
+    frame.MsgID = k % 2048;
     frame.data.u64 = k+1;
     if (tx)
       can->Write(&frame, pdMS_TO_TICKS(10));
@@ -367,6 +455,16 @@ void test_command(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc,
   MyCommandApp.Display(writer);
   }
 
+void test_filewriter(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc, const char* const* argv)
+  {
+  FileWriter fw(argv[0], true);
+  fw.puts("Writing 10 lines...");
+  for (int i=1; i<=10; i++)
+    fw.printf("Line %d\n", i);
+  fw.puts("Done.");
+  writer->printf("Done, check log and vfs cat %s\n", argv[0]);
+  }
+
 class TestFrameworkInit
   {
   public: TestFrameworkInit();
@@ -385,6 +483,10 @@ TestFrameworkInit::TestFrameworkInit()
   cmd_test->RegisterCommand("chargen","Character generator",test_chargen,"[<#lines>] [<delay_ms>]",0,2);
   cmd_test->RegisterCommand("echo", "Test getchar", test_echo);
   cmd_test->RegisterCommand("watchdog", "Test task spinning (and watchdog firing)", test_watchdog);
+  cmd_test->RegisterCommand("stackoverflow", "Test stack overflow detection (crashes)", test_stackoverflow);
+  OvmsCommand* cmd_heap = cmd_test->RegisterCommand("heapcorruption", "Test heap integrity checker", test_heapcorruption);
+  cmd_heap->RegisterCommand("keep", "Keep test corruption in place", test_heapcorruption);
+  cmd_heap->RegisterCommand("restore", "Restore heap after test (default operation)", test_heapcorruption);
   cmd_test->RegisterCommand("realloc", "Test memory re-allocations", test_realloc);
   cmd_test->RegisterCommand("spiram", "Test SPI RAM memory usage", test_spiram);
   cmd_test->RegisterCommand("strverscmp", "Test strverscmp function", test_strverscmp, "", 2, 2);
@@ -394,4 +496,5 @@ TestFrameworkInit::TestFrameworkInit()
   cmd_test->RegisterCommand("string", "Test std::string memory corruption", test_string, "<loopcnt> <mode>\n"
     "mode: 1=m.AsJSON, 2=m.AsString, 3=m.name, 4=const cfg string, 5=const local cstr, 6=const local string", 2, 2);
   cmd_test->RegisterCommand("commands", "List command tree", test_command);
+  cmd_test->RegisterCommand("filewriter", "Test file writer", test_filewriter, "<path>", 1, 1);
   }

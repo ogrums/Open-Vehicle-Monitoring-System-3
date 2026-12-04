@@ -45,11 +45,12 @@ static const char *TAG = "v-vweup";
 #include "vehicle_vweup.h"
 #include "vweup_obd.h"
 
- 
+
 //
 // General PIDs for all model years
 //
-const OvmsVehicle::poll_pid_t vweup_polls[] = {
+
+const OvmsPoller::poll_pid_t vweup_polls[] = {
   // Note: poller ticker cycles at 3600 seconds = max period
   // { ecu, type, pid, {_OFF,_AWAKE,_CHARGING,_ON}, bus, protocol }
 
@@ -64,7 +65,7 @@ const OvmsVehicle::poll_pid_t vweup_polls[] = {
   {VWUP_MOT_ELEC, UDS_READ, VWUP_MOT_ELEC_SOC_NORM,         {  0,  0,  0, 20}, 1, ISOTP_STD},
   {VWUP_MOT_ELEC, UDS_READ, VWUP_MOT_ELEC_SOC_ABS,          {  0,  0,  0, 20}, 1, ISOTP_STD},
   {VWUP_BAT_MGMT, UDS_READ, VWUP_BAT_MGMT_SOC_ABS,          {  0, 20, 20, 20}, 1, ISOTP_STD},
-  {VWUP_CHG_MGMT, UDS_READ, VWUP_CHG_MGMT_SOC_NORM,         {  0, 20, 20,  0}, 1, ISOTP_STD},
+  {VWUP_CHG_MGMT, UDS_READ, VWUP_CHG_MGMT_SOC_NORM,         {  0, 20, 20, 20}, 1, ISOTP_STD},
   {VWUP_BAT_MGMT, UDS_READ, VWUP_BAT_MGMT_ENERGY_COUNTERS,  {  0, 20, 20, 20}, 1, ISOTP_STD},
   // Energy counters need to be polled directly after the SOCs and at the same interval
 
@@ -73,11 +74,15 @@ const OvmsVehicle::poll_pid_t vweup_polls[] = {
   // Same tick & order important of above 2: VWUP_BAT_MGMT_CELL_MIN calculates the delta
 
   {VWUP_BAT_MGMT, UDS_READ, VWUP_BAT_MGMT_TEMP,             {  0, 20, 20, 20}, 1, ISOTP_STD},
+  //{VWUP_BAT_MGMT, UDS_READ, VWUP_BAT_MGMT_HIST18,           {  0, 20, 20, 20}, 1, ISOTP_STD}, // not yet implemented
+  {VWUP_BAT_MGMT, UDS_READ, VWUP_BAT_MGMT_SOH_CAC,          {  0,600,600,600}, 1, ISOTP_STD},
+  {VWUP_BAT_MGMT, UDS_READ, VWUP_BAT_MGMT_SOH_HIST,         {  0,600,600,600}, 1, ISOTP_STD},
+  {VWUP_BAT_MGMT, UDS_READ, VWUP_BAT_MGMT_HIST01,           {  0,600,600,600}, 1, ISOTP_STD},
+  {VWUP_BAT_MGMT, UDS_READ, VWUP_BAT_MGMT_HIST19,           {  0,600,600,600}, 1, ISOTP_STD},
 
   {VWUP_CHG,      UDS_READ, VWUP_CHG_POWER_EFF,             {  0,  0, 10,  0}, 1, ISOTP_STD},
-  {VWUP_CHG,      UDS_READ, VWUP_CHG_POWER_LOSS,            {  0,  0, 10,  0}, 1, ISOTP_STD},
 
-  {VWUP_MFD,      UDS_READ, VWUP_MFD_ODOMETER,              {  0,  0,  0, 60}, 1, ISOTP_STD},
+  {VWUP_BAT_MGMT, UDS_READ, VWUP_BAT_MGMT_ODOMETER,         {  0,999,  0, 15}, 1, ISOTP_STD},
   {VWUP_MFD,      UDS_READ, VWUP_MFD_RANGE_CAP,             {  0,  0,  0, 60}, 1, ISOTP_STD},
 
   {VWUP_MFD,      UDS_READ, VWUP_MFD_SERV_RANGE,            {  0,  0,  0, 60}, 1, ISOTP_STD},
@@ -92,9 +97,14 @@ const OvmsVehicle::poll_pid_t vweup_polls[] = {
 //{VWUP_BAT_MGMT, UDS_READ, VWUP_BAT_MGMT_TEMP_MAX,         {  0,  0,  0, 20}, 1, ISOTP_STD},
 //{VWUP_BAT_MGMT, UDS_READ, VWUP_BAT_MGMT_TEMP_MIN,         {  0,  0,  0, 20}, 1, ISOTP_STD},
 
-  {VWUP_CHG_MGMT, UDS_READ, VWUP_CHG_MGMT_SOC_LIMITS,       {  0, 30, 30, 30}, 1, ISOTP_STD},
-  {VWUP_CHG_MGMT, UDS_READ, VWUP_CHG_MGMT_TIMER_DEF,        {  0, 30, 30, 30}, 1, ISOTP_STD},
-  {VWUP_CHG_MGMT, UDS_READ, VWUP_CHG_MGMT_REM,              {  0,  0, 30,  0}, 1, ISOTP_STD},
+  {VWUP_CHG_MGMT, UDS_READ, VWUP_CHG_MGMT_REM,              {  0,  0, 12,  0}, 1, ISOTP_STD},
+  {VWUP_CHG_MGMT, UDS_READ, VWUP_CHG_MGMT_TIMER_DEF,        {  0, 12, 12, 12}, 1, ISOTP_STD},
+  {VWUP_CHG_MGMT, UDS_READ, VWUP_CHG_MGMT_SOC_LIMITS,       {  0, 12, 12, 12}, 1, ISOTP_STD},
+  // Note: m_timermode_ticker needs to be the polling interval for VWUP_CHG_MGMT_SOC_LIMITS + 1
+  //  (see response handler for VWUP_CHG_MGMT_HV_CHGMODE)
+  {VWUP_CHG_MGMT, UDS_READ, VWUP_CHG_SOCKET,                {  0,  5,  5,  5}, 1, ISOTP_STD},
+  //{VWUP_CHG_MGMT, UDS_READ, VWUP_CHG_HEATER_I,              {  0, 20, 20, 20}, 1, ISOTP_STD}, // not yet implemented
+  //{VWUP_CHG_MGMT, UDS_READ, VWUP_CHG_SOCK_STATS,            {  0, 20, 20, 20}, 1, ISOTP_STD}, // not yet implemented
 
   {VWUP_BRK,      UDS_SESSION, VWUP_EXTDIAG_START,          {  0,  0,  0, 30}, 1, ISOTP_STD},
   {VWUP_BRK,      UDS_READ, VWUP_BRK_TPMS,                  {  0,  0,  0, 30}, 1, ISOTP_STD},
@@ -103,7 +113,10 @@ const OvmsVehicle::poll_pid_t vweup_polls[] = {
 //
 // Specific PIDs for gen1 model (before year 2020)
 //
-const OvmsVehicle::poll_pid_t vweup_gen1_polls[] = {
+const OvmsPoller::poll_pid_t vweup_gen1_polls[] = {
+  // VWUP_MOT_ELEC_GEAR not available
+  {VWUP_MOT_ELEC, UDS_READ, VWUP_MOT_ELEC_DRIVEMODE,        {  0,  0,  0,  5}, 1, ISOTP_STD},
+
   {VWUP_CHG,      UDS_READ, VWUP1_CHG_AC_U,                 {  0,  0,  3,  0}, 1, ISOTP_STD},
   {VWUP_CHG,      UDS_READ, VWUP1_CHG_AC_I,                 {  0,  0,  3,  0}, 1, ISOTP_STD},
   // Same tick & order important of above 2: VWUP_CHG_AC_I calculates the AC power
@@ -116,7 +129,10 @@ const OvmsVehicle::poll_pid_t vweup_gen1_polls[] = {
 //
 // Specific PIDs for gen2 model (from year 2020)
 //
-const OvmsVehicle::poll_pid_t vweup_gen2_polls[] = {
+const OvmsPoller::poll_pid_t vweup_gen2_polls[] = {
+  {VWUP_MOT_ELEC, UDS_READ, VWUP_MOT_ELEC_GEAR,             {  0,  0,  0,  2}, 1, ISOTP_STD},
+  {VWUP_MOT_ELEC, UDS_READ, VWUP_MOT_ELEC_DRIVEMODE,        {  0,  0,  0,  5}, 1, ISOTP_STD},
+
   {VWUP_CHG,      UDS_READ, VWUP2_CHG_AC_U,                 {  0,  0,  3,  0}, 1, ISOTP_STD},
   {VWUP_CHG,      UDS_READ, VWUP2_CHG_AC_I,                 {  0,  0,  3,  0}, 1, ISOTP_STD},
   // Same tick & order important of above 2: VWUP_CHG_AC_I calculates the AC power
@@ -142,11 +158,10 @@ void OvmsVehicleVWeUp::OBDInit()
     m_hv_chgmode  = MyMetrics.InitInt("xvu.e.hv.chgmode", 30, 0, Other, true);
     m_lv_autochg  = MyMetrics.InitInt("xvu.e.lv.autochg", 30, 0);
 
-    bool timermode = StdMetrics.ms_v_charge_timermode->AsBool();
-    int soclim = StdMetrics.ms_v_charge_limit_soc->AsInt();
-    m_chg_timer_socmin = MyMetrics.InitInt("xvu.c.limit.soc.min", SM_STALE_NONE, soclim, Percentage);
-    m_chg_timer_socmax = MyMetrics.InitInt("xvu.c.limit.soc.max", SM_STALE_NONE, soclim, Percentage);
-    m_chg_timer_def = MyMetrics.InitBool("xvu.c.timermode.def", SM_STALE_NONE, timermode);
+    m_timermode_new = StdMetrics.ms_v_charge_timermode->AsBool();
+    m_chg_timer_socmin = MyMetrics.InitInt("xvu.c.limit.soc.min", SM_STALE_NONE, 0, Percentage);
+    m_chg_timer_socmax = MyMetrics.InitInt("xvu.c.limit.soc.max", SM_STALE_NONE, 0, Percentage);
+    m_chg_timer_def = MyMetrics.InitBool("xvu.c.timermode.def", SM_STALE_NONE, m_timermode_new);
 
     BatMgmtSoCAbs = MyMetrics.InitFloat("xvu.b.soc.abs", 100, 0, Percentage);
     MotElecSoCAbs = MyMetrics.InitFloat("xvu.m.soc.abs", 100, 0, Percentage);
@@ -177,9 +192,35 @@ void OvmsVehicleVWeUp::OBDInit()
     TPMSDiffusion = MyMetrics.InitVector<float>("xvu.v.t.diff", SM_STALE_NONE, 0);
     TPMSEmergency = MyMetrics.InitVector<float>("xvu.v.t.emgcy", SM_STALE_NONE, 0);
 
+    // Battery SOH:
+    //  . from ECU 8C PID 74 CB
+    //  - from MFD range estimation
+    //  - from charge energy counting
+    if (!(m_bat_soh_vw = (OvmsMetricFloat*)MyMetrics.Find("xvu.b.soh.vw")))
+      m_bat_soh_vw  = new OvmsMetricFloat("xvu.b.soh.vw", SM_STALE_MAX, Percentage, true);
+    if (!(m_bat_soh_range = (OvmsMetricFloat*)MyMetrics.Find("xvu.b.soh.range")))
+      m_bat_soh_range  = new OvmsMetricFloat("xvu.b.soh.range", SM_STALE_MAX, Percentage, true);
+    if (!(m_bat_soh_charge = (OvmsMetricFloat*)MyMetrics.Find("xvu.b.soh.charge")))
+      m_bat_soh_charge = new OvmsMetricFloat("xvu.b.soh.charge", SM_STALE_MAX, Percentage, true);
+
+    // Battery cell SOH from ECU 8C PID 74 CB
+    m_bat_cell_soh = new OvmsMetricVector<float>("xvu.b.c.soh", SM_STALE_HIGH, Percentage);
+
+    // Battery state time statistics:
+    m_bat_time_total = MyMetrics.InitFloat("xvu.b.time.total", SM_STALE_MAX, 0, Days);
+    m_bat_time_parked = MyMetrics.InitFloat("xvu.b.time.parked", SM_STALE_MAX, 0, Days);
+    m_bat_time_parked_full = MyMetrics.InitFloat("xvu.b.time.parked.full", SM_STALE_MAX, 0, Days);
+    m_bat_time_parked_empty = MyMetrics.InitFloat("xvu.b.time.parked.empty", SM_STALE_MAX, 0, Days);
+    m_bat_time_parked_hot = MyMetrics.InitFloat("xvu.b.time.parked.hot", SM_STALE_MAX, 0, Days);
+    m_bat_time_parked_cold = MyMetrics.InitFloat("xvu.b.time.parked.cold", SM_STALE_MAX, 0, Days);
+    m_bat_time_parked_state = MyMetrics.InitVector<float>("xvu.b.time.parked.state", SM_STALE_MAX, 0, Days);
+    m_bat_time_charged_ac = MyMetrics.InitFloat("xvu.b.time.charged.ac", SM_STALE_MAX, 0, Hours);
+    m_bat_time_charged_dc = MyMetrics.InitFloat("xvu.b.time.charged.dc", SM_STALE_MAX, 0, Hours);
+
     // Battery energy according to MFD range estimation:
     m_bat_energy_range  = MyMetrics.InitFloat("xvu.b.energy.range", SM_STALE_MAX, 0, kWh);
     m_bat_cap_kwh_range = MyMetrics.InitFloat("xvu.b.cap.kwh.range", SM_STALE_MAX, 0, kWh);
+    std::fill_n(m_bat_cap_range_hist, sizeof_array(m_bat_cap_range_hist), 0);
 
     // Battery capacity calculations from charge SOC & coulomb/energy delta:
     m_bat_cap_ah_abs    = MyMetrics.InitFloat("xvu.b.cap.ah.abs", SM_STALE_MAX, 0, AmpHours, true);
@@ -192,27 +233,67 @@ void OvmsVehicleVWeUp::OBDInit()
     m_smooth_cap_ah_norm .Init(15, m_bat_cap_ah_norm->AsFloat(),  m_bat_cap_ah_norm->AsFloat() != 0);
     m_smooth_cap_kwh_abs .Init(15, m_bat_cap_kwh_abs->AsFloat(),  m_bat_cap_kwh_abs->AsFloat() != 0);
     m_smooth_cap_kwh_norm.Init(15, m_bat_cap_kwh_norm->AsFloat(), m_bat_cap_kwh_norm->AsFloat() != 0);
+  }
 
+  // Init model year dependent cell module SOH history metrics:
+  int cmods = (vweup_modelyear > 2019) ? 14 : 17;
+  m_bat_cmod_hist.clear();
+  m_bat_cmod_hist.reserve(cmods);
+  char mname[30];
+  const char *sname;
+  for (int i = 0; i < 17; i++)
+  {
+    // query existing metric:
+    sprintf(mname, "xvu.b.hist.soh.mod.%02d", i+1);
+    OvmsMetricVector<float> *metric = (OvmsMetricVector<float>*) MyMetrics.Find(mname);
+
+    if (i >= cmods)
+    {
+      // no longer needed for the current model; delete:
+      if (metric) {
+        sname = metric->m_name;
+        MyMetrics.DeregisterMetric(metric);
+        free((void*)sname);
+      }
+    }
+    else
+    {
+      // create/store metric:
+      if (!metric) {
+        sname = strdup(mname); // safe, vehicle class is InternalRamAllocated
+        metric = new OvmsMetricVector<float>(sname, SM_STALE_HIGH, Percentage);
+      }
+      m_bat_cmod_hist[i] = metric;
+    }
+  }
+
+  if (m_obd_state == OBDS_Init)
+  {
     // Start can1:
     RegisterCanBus(1, CAN_MODE_ACTIVE, CAN_SPEED_500KBPS);
   }
+
 
   //
   // Init/reconfigure poller
   //
 
+  obd_state_t previous_state = m_obd_state;
   m_obd_state = OBDS_Config;
 
-  PollSetPidList(m_can1, NULL);
-  PollSetThrottling(0);
-  PollSetResponseSeparationTime(1);
+  if (previous_state != OBDS_Pause)
+  {
+    PollSetPidList(m_can1, NULL);
+    PollSetThrottling(0);
+    PollSetResponseSeparationTime(1);
 
-  if (StandardMetrics.ms_v_charge_inprogress->AsBool())
-    PollSetState(VWEUP_CHARGING);
-  else if (StandardMetrics.ms_v_env_on->AsBool())
-    PollSetState(VWEUP_ON);
-  else
-    PollSetState(VWEUP_OFF);
+    if (StandardMetrics.ms_v_charge_inprogress->AsBool())
+      PollSetState(VWEUP_CHARGING);
+    else if (StandardMetrics.ms_v_env_on->AsBool())
+      PollSetState(VWEUP_ON);
+    else
+      PollSetState(VWEUP_OFF);
+  }
 
   m_poll_vector.clear();
 
@@ -237,12 +318,14 @@ void OvmsVehicleVWeUp::OBDInit()
     m_poll_vector.insert(m_poll_vector.end(), {
       {VWUP_MOT_ELEC, UDS_READ, VWUP_MOT_ELEC_SPEED,    {  0,  0,  0,  1}, 1, ISOTP_STD},
       // … speed interval = VWUP_BAT_MGMT_U & _I to get a consistent consumption calculation
+      {VWUP_MOT_ELEC, UDS_READ, VWUP_MOT_ELEC_STATE,    {  0,  0,  0,  2}, 1, ISOTP_STD},
     });
   }
 
   // Add high priority PIDs:
   m_poll_vector.insert(m_poll_vector.end(), {
     {VWUP_MOT_ELEC, UDS_READ, VWUP_MOT_ELEC_POWER_MOT,  {  0,  0,  0,  1}, 1, ISOTP_STD},
+    {VWUP_MOT_ELEC, UDS_READ, VWUP_MOT_ELEC_ACCEL,      {  0,  0,  0,  1}, 1, ISOTP_STD},
   });
 
   // Add model year specific AC charger PIDs:
@@ -286,23 +369,28 @@ void OvmsVehicleVWeUp::OBDInit()
     //  Gen2 (2020): 2P84S in 14 modules
     //  Gen1 (2013): 2P102S in 16+1 modules
     int volts = (vweup_modelyear > 2019) ? 84 : 102;
-    int temps = (vweup_modelyear > 2019) ? 14 : 16;
+    int cmods = (vweup_modelyear > 2019) ? 14 : 17;
 
     // Add PIDs to poll list:
-    OvmsVehicle::poll_pid_t p = { VWUP_BAT_MGMT, UDS_READ, 0, {0,0,0,0}, 1, ISOTP_STD };
+    OvmsPoller::poll_pid_t p = { VWUP_BAT_MGMT, UDS_READ, 0, {0,0,0,0}, 1, ISOTP_STD };
     p.polltime[VWEUP_ON]        = m_cfg_cell_interval_drv;
     p.polltime[VWEUP_CHARGING]  = m_cfg_cell_interval_chg;
     p.polltime[VWEUP_AWAKE]     = m_cfg_cell_interval_awk;
-    for (int i = 0; i < volts; i++) {
-      p.pid = VWUP_BAT_MGMT_CELL_VBASE + i;
+
+    // From voltages & deviation under load, it seems voltages are numbered across the
+    // cell modules, with the first group of values corresponding to the cell packs
+    // at the outer edges of the modules (tend to show lower values & negative deviation).
+    // As the gradient analysis relies on cell index matching read index, we need
+    // to rearrange the voltage poll sequence:
+    for (int vi = 0; vi < volts; vi++) {
+      int pi = (vi % 6) * cmods + (vi / 6);
+      p.pid = VWUP_BAT_MGMT_CELL_VBASE + pi;
       m_poll_vector.push_back(p);
     }
-    for (int i = 0; i < temps; i++) {
-      p.pid = VWUP_BAT_MGMT_CELL_TBASE + i;
-      m_poll_vector.push_back(p);
-    }
-    if (vweup_modelyear <= 2019) {
-      p.pid = VWUP_BAT_MGMT_CELL_T17;
+
+    // Add temperature polls (one per cell module):
+    for (int ti = 0; ti < cmods; ti++) {
+      p.pid = (ti < 16) ? VWUP_BAT_MGMT_CELL_TBASE + ti : VWUP_BAT_MGMT_CELL_T17;
       m_poll_vector.push_back(p);
     }
 
@@ -316,17 +404,46 @@ void OvmsVehicleVWeUp::OBDInit()
   // Terminate poll list:
   m_poll_vector.push_back(POLL_LIST_END);
   ESP_LOGD(TAG, "Poll vector: size=%d cap=%d", m_poll_vector.size(), m_poll_vector.capacity());
-  PollSetPidList(m_can1, m_poll_vector.data());
 
-  m_obd_state = OBDS_Run;
+  if (previous_state == OBDS_Pause)
+  {
+    m_obd_state = OBDS_Pause;
+  }
+  else
+  {
+    PollSetPidList(m_can1, m_poll_vector.data());
+    m_obd_state = OBDS_Run;
+  }
 }
 
 
 void OvmsVehicleVWeUp::OBDDeInit()
 {
-  m_obd_state = OBDS_DeInit;
   ESP_LOGI(TAG, "Stopping connection: OBDII");
+  m_obd_state = OBDS_DeInit;
   PollSetPidList(m_can1, NULL);
+  m_poll_vector.clear();
+}
+
+/**
+ * OBDSetState: set the OBD state, log the change
+ */
+bool OvmsVehicleVWeUp::OBDSetState(obd_state_t state)
+{
+  if (m_obd_state == OBDS_Run && state == OBDS_Pause)
+  {
+    ESP_LOGW(TAG, "OBDSetState: %s -> %s", GetOBDStateName(m_obd_state), GetOBDStateName(state));
+    PollSetPidList(m_can1, NULL);
+    m_obd_state = OBDS_Pause;
+  }
+  else if (m_obd_state == OBDS_Pause && state == OBDS_Run)
+  {
+    ESP_LOGI(TAG, "OBDSetState: %s -> %s", GetOBDStateName(m_obd_state), GetOBDStateName(state));
+    PollSetPidList(m_can1, m_poll_vector.data());
+    m_obd_state = OBDS_Run;
+  }
+
+  return m_obd_state == state;
 }
 
 
@@ -335,8 +452,7 @@ void OvmsVehicleVWeUp::OBDDeInit()
  */
 void OvmsVehicleVWeUp::PollSetState(uint8_t state)
 {
-  const char *statename[] = { "OFF", "AWAKE", "CHARGING", "ON" };
-  ESP_LOGI(TAG, "PollSetState: %s -> %s", statename[m_poll_state], statename[state]);
+  ESP_LOGI(TAG, "PollSetState: %s -> %s", GetPollStateName(m_poll_state), GetPollStateName(state));
   OvmsVehicle::PollSetState(state);
 }
 
@@ -345,7 +461,7 @@ void OvmsVehicleVWeUp::PollSetState(uint8_t state)
  * PollerStateTicker: check for state changes
  *  This is called by VehicleTicker1() just before the next PollerSend().
  */
-void OvmsVehicleVWeUp::PollerStateTicker()
+void OvmsVehicleVWeUp::PollerStateTicker(canbus *bus)
 {
   // T26 state management has precedence if available:
   if (HasT26() || m_obd_state != OBDS_Run)
@@ -387,20 +503,9 @@ void OvmsVehicleVWeUp::PollerStateTicker()
   // - v_env_awake = car has been switched on by the user (yeah, confusing name, may be changed itf)
   StdMetrics.ms_v_env_awake->SetValue(car_online && lv_pwrstate > 12);
 
-  // - v_env_on = "ignition" / drivable mode: this is currently still a heuristical guess;
-  //      set when ON & DC converter puts out more than 14V, reset when not ON
-  //      (TODO: find proper PID)
+  // - v_env_on = "ignition" / drivable mode: clear if not on, in case we missed the PID change:
   if (poll_state != VWEUP_ON) {
     StdMetrics.ms_v_env_on->SetValue(false);
-  }
-  else if (StdMetrics.ms_v_env_on->AsBool() == false && dcdc_voltage > 14) {
-    // TODO: get real charge port state
-    // For now, we assume the port has been closed when the car is started:
-    StdMetrics.ms_v_charge_duration_full->SetValue(0);
-    StdMetrics.ms_v_door_chargeport->SetValue(false);
-    StdMetrics.ms_v_charge_substate->SetValue("");
-    StdMetrics.ms_v_charge_state->SetValue("");
-    StdMetrics.ms_v_env_on->SetValue(true);
   }
 
   //
@@ -409,10 +514,10 @@ void OvmsVehicleVWeUp::PollerStateTicker()
 
   if (poll_state != m_poll_state) {
     ESP_LOGD(TAG,
-      "PollerStateTicker: [%s] LVPwrState=%d HVChgMode=%d LVAutoChg=%d "
-      "12V=%.1f DCDC_U=%.1f DCDC_I=%.1f ChgEff=%.1f BatI=%.1f BatIAge=%u => PollState %d->%d",
-      car_online ? "online" : "offline", lv_pwrstate, hv_chgmode, m_lv_autochg->AsInt(),
-      StdMetrics.ms_v_bat_12v_voltage->AsFloat(),
+      "PollerStateTicker: [%s] LVPwrState=%d HVChgMode=%d SOC=%.1f%% LVAutoChg=%d "
+      "12V=%.1f DCDC_U=%.1f DCDC_I=%.1f ChgEff=%.1f BatI=%.1f BatIAge=%" PRIu32 " => PollState %d->%d",
+      car_online ? "online" : "offline", lv_pwrstate, hv_chgmode, StdMetrics.ms_v_bat_soc->AsFloat(),
+      m_lv_autochg->AsInt(), StdMetrics.ms_v_bat_12v_voltage->AsFloat(),
       dcdc_voltage, StdMetrics.ms_v_charge_12v_current->AsFloat(),
       ChargerPowerEffEcu->AsFloat(),
       StdMetrics.ms_v_bat_current->AsFloat(), StdMetrics.ms_v_bat_current->Age(),
@@ -427,14 +532,19 @@ void OvmsVehicleVWeUp::PollerStateTicker()
       SetUsePhase(UP_Charging);
       ResetChargeCounters();
 
-      // TODO: get real port & pilot states, fake for now:
-      StdMetrics.ms_v_door_chargeport->SetValue(true);
+      // TODO: get real charge pilot states, fake for now:
       StdMetrics.ms_v_charge_pilot->SetValue(true);
 
-      UpdateChargeParams();
-      SetChargeState(true);
-
       PollSetState(VWEUP_CHARGING);
+
+      // Take charge counter references after 6 seconds to collect an initial SOC correction
+      // and initial charge power reading:
+      m_chargestop_ticker = 0;
+      m_chargestart_ticker = 6;
+    }
+    else if (m_chargestart_ticker && --m_chargestart_ticker == 0) {
+      UpdateChargeTimes(); // also sets the charge mode
+      SetChargeState(true);
     }
     return;
   }
@@ -444,6 +554,12 @@ void OvmsVehicleVWeUp::PollerStateTicker()
     // TODO: get real charge pilot states, fake for now:
     StdMetrics.ms_v_charge_pilot->SetValue(false);
 
+    // On charge stop, we need to delay the actual state change to collect the final SOC first
+    // (SOC is needed to determine if the charge is done or was interrupted):
+    m_chargestart_ticker = 0;
+    m_chargestop_ticker = 6;
+  }
+  else if (m_chargestop_ticker && --m_chargestop_ticker == 0) {
     SetChargeState(false);
   }
 
@@ -457,10 +573,19 @@ void OvmsVehicleVWeUp::PollerStateTicker()
 
       // Fetch VIN once:
       if (!StdMetrics.ms_v_vin->IsDefined()) {
-        std::string vin;
-        if (PollSingleRequest(m_can1, VWUP_MOT_ELEC, UDS_READ, VWUP_MOT_ELEC_VIN, vin) == 0) {
-          StdMetrics.ms_v_vin->SetValue(vin.substr(1));
-        }
+        // PollerStateTicker() is now called within the poller context, and the blocking PollSingleRequest()
+        // call is not allowed from within the poller context, so queue async request:
+        auto poll_entry = std::shared_ptr<OvmsPoller::OnceOffPoll>(
+          new OvmsPoller::OnceOffPoll(
+            [](uint16_t type, uint32_t module_sent, uint32_t module_rec, uint16_t pid,
+                CAN_frame_format_t format, const std::string &data)
+            {
+              StdMetrics.ms_v_vin->SetValue(data.substr(1));
+            },
+            nullptr,
+            VWUP_MOT_ELEC, UDS_READ, VWUP_MOT_ELEC_VIN,
+            ISOTP_STD, 0, 3));
+        PollRequest(m_can1, "!xvu.vin", poll_entry);
       }
 
       // Start regular polling:
@@ -495,13 +620,13 @@ void OvmsVehicleVWeUp::PollerStateTicker()
 }
 
 
-void OvmsVehicleVWeUp::IncomingPollReply(canbus *bus, uint16_t type, uint16_t pid, uint8_t *data, uint8_t length, uint16_t mlremain)
+void OvmsVehicleVWeUp::IncomingPollReply(const OvmsPoller::poll_job_t &job, uint8_t* data, uint8_t length)
 {
   if (m_obd_state != OBDS_Run)
     return;
 
   // If not all data is here: wait for the next call
-  if (!PollReply.AddNewData(pid, data, length, mlremain)) {
+  if (!PollReply.AddNewData(job.pid, data, length, job.mlremain)) {
     return;
   }
 
@@ -512,16 +637,21 @@ void OvmsVehicleVWeUp::IncomingPollReply(canbus *bus, uint16_t type, uint16_t pi
   // Handle reply for diagnostic session
   //
 
-  if (type == UDS_SESSION)
+  if (job.type == UDS_SESSION)
     return;
 
   //
   // Handle BMS cell voltage & temperatures
   //
 
-  if (pid >= VWUP_BAT_MGMT_CELL_VBASE && pid <= VWUP_BAT_MGMT_CELL_VLAST)
+  if (job.pid >= VWUP_BAT_MGMT_CELL_VBASE && job.pid <= VWUP_BAT_MGMT_CELL_VLAST)
   {
-    uint16_t vi = pid - VWUP_BAT_MGMT_CELL_VBASE;
+    uint16_t pi = job.pid - VWUP_BAT_MGMT_CELL_VBASE;
+
+    // get cell index from poll index:
+    uint16_t cmods = (vweup_modelyear > 2019) ? 14 : 17;
+    uint16_t vi = (pi % cmods) * 6 + (pi / cmods);
+
     if (vi < m_cell_last_vi) {
       BmsRestartCellVoltages();
     }
@@ -532,10 +662,10 @@ void OvmsVehicleVWeUp::IncomingPollReply(canbus *bus, uint16_t type, uint16_t pi
     return;
   }
 
-  if ((pid >= VWUP_BAT_MGMT_CELL_TBASE && pid <= VWUP_BAT_MGMT_CELL_TLAST) ||
-      (pid == VWUP_BAT_MGMT_CELL_T17))
+  if ((job.pid >= VWUP_BAT_MGMT_CELL_TBASE && job.pid <= VWUP_BAT_MGMT_CELL_TLAST) ||
+      (job.pid == VWUP_BAT_MGMT_CELL_T17))
   {
-    uint16_t ti = (pid == VWUP_BAT_MGMT_CELL_T17) ? 16 : pid - VWUP_BAT_MGMT_CELL_TBASE;
+    uint16_t ti = (job.pid == VWUP_BAT_MGMT_CELL_T17) ? 16 : job.pid - VWUP_BAT_MGMT_CELL_TBASE;
     if (ti < m_cell_last_ti) {
       BmsRestartCellTemperatures();
     }
@@ -550,7 +680,7 @@ void OvmsVehicleVWeUp::IncomingPollReply(canbus *bus, uint16_t type, uint16_t pi
   // Handle regular PIDs
   //
 
-  switch (pid) {
+  switch (job.pid) {
 
     case VWUP_CHG_MGMT_LV_PWRSTATE:
       if (PollReply.FromUint8("VWUP_CHG_MGMT_LV_PWRSTATE", ivalue)) {
@@ -568,21 +698,31 @@ void OvmsVehicleVWeUp::IncomingPollReply(canbus *bus, uint16_t type, uint16_t pi
 
     case VWUP_CHG_MGMT_HV_CHGMODE:
       if (PollReply.FromUint8("VWUP_CHG_MGMT_HV_CHGMODE", ivalue)) {
+        VALUE_LOG(TAG, "VWUP_CHG_MGMT_HV_CHGMODE=%d", ivalue);
         m_hv_chgmode->SetValue(ivalue);
         if (ivalue >= 4)
           SetChargeType(CHGTYPE_DC);
         else if (ivalue >= 1)
           SetChargeType(CHGTYPE_AC);
-        else
-          SetChargeType(CHGTYPE_None);
-        VALUE_LOG(TAG, "VWUP_CHG_MGMT_HV_CHGMODE=%d", ivalue);
+        // …else: delay clearing of the charge type until the charge stop/done
+        // notification & log entry have been created, see NotifiedVehicleChargeState()
       }
       if (PollReply.FromUint8("VWUP_CHG_MGMT_TIMERMODE", ivalue, 1)) {
-        bool timermode = (ivalue != 0);
-        bool modified = StdMetrics.ms_v_charge_timermode->SetValue(timermode);
         VALUE_LOG(TAG, "VWUP_CHG_MGMT_TIMERMODE=%d", ivalue);
-        if (modified)
-          UpdateChargeParams();
+        m_timermode_new = (ivalue != 0);
+        // VWUP_CHG_MGMT_HV_CHGMODE is polled per second.
+        // Timer mode SOC limits are polled separately with a larger
+        // interval. To get a consistent update, the actual mode update
+        // is done by the VWUP_CHG_MGMT_SOC_LIMITS handler (see below).
+      }
+      break;
+
+    case VWUP_CHG_MGMT_REM:
+      // This only gets updates while charging.
+      // Ignore charge shutdown value of 127 to keep last estimation:
+      if (PollReply.FromUint8("VWUP_CHG_MGMT_REM", value) && value != 127) {
+        m_chg_ctp_car = value * 5;
+        VALUE_LOG(TAG, "VWUP_CHG_MGMT_REM=%f => %d", value, m_chg_ctp_car);
       }
       break;
 
@@ -598,15 +738,42 @@ void OvmsVehicleVWeUp::IncomingPollReply(canbus *bus, uint16_t type, uint16_t pi
       int socmin, socmax;
       if (PollReply.FromUint8("VWUP_CHG_MGMT_SOC_LIMIT_MAX", socmax, 1)) {
         PollReply.FromUint8("VWUP_CHG_MGMT_SOC_LIMIT_MIN", socmin);
+        VALUE_LOG(TAG, "VWUP_CHG_MGMT_SOC_LIMITS MIN=%d%% MAX=%d%%", socmin, socmax);
+
         bool modified =
           m_chg_timer_socmin->SetValue(socmin) |
           m_chg_timer_socmax->SetValue(socmax);
-        VALUE_LOG(TAG, "VWUP_CHG_MGMT_SOC_LIMITS MIN=%d%% MAX=%d%%", socmin, socmax);
-        if (modified)
-          UpdateChargeParams();
+
+        // Timer mode is disabled by the car before a DC charge, but re-enabled
+        // just before the actual charge stop. We want the charge stop
+        // notification & log entries to contain the mode used for the charge,
+        // so we delegate the mode change to the ticker in this case.
+        // On a DC charge start, the mode update comes with the charge
+        // start signal, and we will get an SOC_LIMITS update right after
+        // the poll state is changed to CHARGING, so charge_inprogress will
+        // still be false and the mode is updated immediately and without
+        // a notification.
+        if (m_timermode_ticker == 0 &&
+            m_timermode_new != StdMetrics.ms_v_charge_timermode->AsBool() &&
+            StdMetrics.ms_v_charge_inprogress->AsBool())
+        {
+          ESP_LOGI(TAG, "IncomingPollReply: starting delayed charge timer mode update, new mode: %d", m_timermode_new);
+          m_timermode_ticker = 6;
+          // Note: this ticker is additionally paused while another charge
+          // ticker is running, so the delay adds to those.
+        }
+
+        // If no ticker has been started, we can update immediately:
+        else if (m_timermode_ticker == 0)
+        {
+          modified |= StdMetrics.ms_v_charge_timermode->SetValue(m_timermode_new);
+          if (modified)
+            UpdateChargeTimes();
+        }
       }
       break;
     }
+
 
     case VWUP_BAT_MGMT_U:
       if (PollReply.FromUint16("VWUP_BAT_MGMT_U", value)) {
@@ -621,36 +788,47 @@ void OvmsVehicleVWeUp::IncomingPollReply(canbus *bus, uint16_t type, uint16_t pi
         VALUE_LOG(TAG, "VWUP_BAT_MGMT_I=%f => %f", value, StdMetrics.ms_v_bat_current->AsFloat());
 
         value = StdMetrics.ms_v_bat_voltage->AsFloat() * StdMetrics.ms_v_bat_current->AsFloat() / 1000.0f;
-        StdMetrics.ms_v_bat_power->SetValue(value);
+        bool changed = StdMetrics.ms_v_bat_power->SetValue(value);
         VALUE_LOG(TAG, "VWUP_BAT_MGMT_POWER=%f => %f", value, StdMetrics.ms_v_bat_power->AsFloat());
+        // Translate power changes into charge time predictions immediately, this is important
+        // for the initial charge notification:
+        if (changed && IsCharging())
+          UpdateChargeTimes();
       }
       break;
 
     case VWUP_MOT_ELEC_SOC_NORM:
-      // Gets updates while driving
+      // (Gets updates only while driving)
+      // This SOC only losely correlates to the instrument cluster SOC; on high SOC
+      // it lowers faster initially, but on low SOC it stays higher.
+      // Data analysis indicates this SOC is mainly coulomb counting based.
+      // MFD range capacity correlates linearly to this SOC.
       if (PollReply.FromUint16("VWUP_MOT_ELEC_SOC_NORM", value)) {
-        StdMetrics.ms_v_bat_soc->SetValue(value / 100.0f);
-        MotElecSoCNorm->SetValue(value / 100.0f);
-        VALUE_LOG(TAG, "VWUP_MOT_ELEC_SOC_NORM=%f => %f", value, StdMetrics.ms_v_bat_soc->AsFloat());
-        // Update range:
-        StandardMetrics.ms_v_bat_range_ideal->SetValue(
-          StdMetrics.ms_v_bat_range_full->AsFloat() * (StdMetrics.ms_v_bat_soc->AsFloat() / 100));
+        float soc = value / 100;
+        VALUE_LOG(TAG, "VWUP_MOT_ELEC_SOC_NORM=%f => %f", value, soc);
+        MotElecSoCNorm->SetValue(soc);
       }
       break;
 
     case VWUP_CHG_MGMT_SOC_NORM:
-      // Gets updates while charging
+      // This SOC matches the instrument cluster SOC and is available while
+      // driving and while charging, so we use this as the standard user SOC.
+      // Note: according to the telemetry analysis, this is not linear
+      // with available energy or coulomb, does not compensate the voltage
+      // characteristics and shows some calibration point(s) during charging;
+      // be aware this SOC can run backwards during a charge.
       if (PollReply.FromUint8("VWUP_CHG_MGMT_SOC_NORM", value)) {
         float soc = value / 2.0f;
-        StdMetrics.ms_v_bat_soc->SetValue(soc);
-        ChgMgmtSoCNorm->SetValue(soc);
         VALUE_LOG(TAG, "VWUP_CHG_MGMT_SOC_NORM=%f => %f", value, soc);
-        // Update range:
-        StdMetrics.ms_v_bat_range_ideal->SetValue(
-          StdMetrics.ms_v_bat_range_full->AsFloat() * (soc / 100));
-        if (HasNoT26()) {
-          // Calculate estimated range from last known factor:
-          StdMetrics.ms_v_bat_range_est->SetValue(soc * m_range_est_factor);
+        ChgMgmtSoCNorm->SetValue(soc);
+        if (StdMetrics.ms_v_bat_soc->SetValue(soc)) {
+          UpdateChargeTimes();
+          StandardMetrics.ms_v_bat_range_ideal->SetValue(
+            StdMetrics.ms_v_bat_range_full->AsFloat() * (soc / 100));
+          if (IsCharging() && HasNoT26()) {
+            // Calculate estimated range from last known factor:
+            StdMetrics.ms_v_bat_range_est->SetValue(soc * m_range_est_factor);
+          }
         }
       }
       break;
@@ -677,12 +855,49 @@ void OvmsVehicleVWeUp::IncomingPollReply(canbus *bus, uint16_t type, uint16_t pi
         float energy_avail = value / 10;
         m_bat_energy_range->SetValue(energy_avail);
         VALUE_LOG(TAG, "VWUP_MFD_RANGE_ENERGY=%g => %.1fkWh", value, energy_avail);
-        // Stable capacity derivation only possible for SOC >= 30%:
-        float soc = StdMetrics.ms_v_bat_soc->AsFloat();
-        if (soc >= 30) {
-          float capacity = energy_avail / soc * 100;
-          m_bat_cap_kwh_range->SetValue(capacity);
-          VALUE_LOG(TAG, "VWUP_MFD_RANGE_CAP=%.1fkWh", capacity);
+
+        //  We assume this to be usable as an indicator for the overall CAC & SOH,
+        //  as the range estimation needs to be based on the actual (aged) battery capacity.
+        //  The value may include a battery temperature compensation, so may change
+        //  from summer to winter, this isn't known yet. There also may be a separate
+        //  actual SOH reading available (to be discovered).
+
+        // Analysis of the SOC monitor log indicates this capacity relates to the engine ECU SOC:
+        float soc_fct = MotElecSoCNorm->AsFloat() / 100;
+
+        // Value resolution is at only 0.1 kWh, also capacity seems artificially reduced by the
+        //  car below 30% SOC, so we limit the calculation to…
+        if (energy_avail > 3.0 && soc_fct >= 0.30)
+        {
+          float energy_full = energy_avail / soc_fct;
+          m_bat_cap_kwh_range->SetValue(energy_full);
+          VALUE_LOG(TAG, "VWUP_MFD_RANGE_CAP=%f => %.1fkWh => full=%.1fkWh",
+            value, energy_avail, energy_full);
+          
+          // The range estimation based capacity decreases with SOC and temperature, so we
+          //  only update the SOH from the smoothed maximum values seen. Also, if this is
+          //  the first SOH taken, the SOC needs to be above 70% to minimize the errors.
+
+          m_bat_cap_range_hist[0] = m_bat_cap_range_hist[1];
+          m_bat_cap_range_hist[1] = m_bat_cap_range_hist[2] ? m_bat_cap_range_hist[2] : energy_full;
+          m_bat_cap_range_hist[2] = energy_full;
+
+          if (m_bat_cap_range_hist[1] >  m_bat_cap_range_hist[0] &&
+              m_bat_cap_range_hist[1] >= m_bat_cap_range_hist[2] &&
+              (m_bat_soh_range->IsDefined() || soc_fct >= 0.70))
+          {
+            // Calculate SOH from maximum in m_bat_cap_range_hist[1]:
+            // Gen2: 32.3 kWh net / 36.8 kWh gross, 2P84S = 120 Ah, 260 km WLTP
+            // Gen1: 16.4 kWh net / 18.7 kWh gross, 2P102S = 50 Ah, 160 km WLTP
+            float soh_new = m_bat_cap_range_hist[1] / ((vweup_modelyear > 2019) ?  32.3f :  16.4f) * 100;
+
+            // Smooth SOH downwards:
+            float soh_old = m_bat_soh_range->AsFloat();
+            if (soh_new < soh_old)
+              soh_new = (49 * soh_old + soh_new) / 50;
+            m_bat_soh_range->SetValue(soh_new); // → MetricModified() → SetSOH()
+            ESP_LOGD(TAG, "VWUP_MFD_RANGE_CAP: max=%.2fkWh => SOH=%.3f%%", m_bat_cap_range_hist[1], soh_new);
+          }
         }
       }
       break;
@@ -703,8 +918,8 @@ void OvmsVehicleVWeUp::IncomingPollReply(canbus *bus, uint16_t type, uint16_t pi
       break;
 
     case VWUP_BAT_MGMT_ENERGY_COUNTERS: {
-      const float coulomb_factor = 4000000.0 / std::pow(2, 31);
-      const float energy_factor  =  250000.0 / std::pow(2, 31);
+      const float coulomb_factor = 0.0018204444;
+      const float energy_factor  =  0.0001165084;
       bool charge_inprogress = StdMetrics.ms_v_charge_inprogress->AsBool();
       if (PollReply.FromInt32("VWUP_BAT_MGMT_COULOMB_COUNTERS_RECD", value, 0)) {
         float coulomb_recd_total = value * coulomb_factor;
@@ -791,6 +1006,136 @@ void OvmsVehicleVWeUp::IncomingPollReply(canbus *bus, uint16_t type, uint16_t pi
       if (PollReply.FromInt16("VWUP_BAT_MGMT_TEMP", value)) {
         StdMetrics.ms_v_bat_temp->SetValue(value / 64.0f);
         VALUE_LOG(TAG, "VWUP_BAT_MGMT_TEMP=%f => %f", value, StdMetrics.ms_v_bat_temp->AsFloat());
+      }
+      break;
+
+    case VWUP_BAT_MGMT_SOH_CAC:
+      if (PollReply.FromUint16("VWUP_BAT_MGMT_SOH_CAC", value, 0)) {
+        float cac = value / 100.0f;
+        float soh = value / ((vweup_modelyear > 2019) ? 120.0f : 50.0f);
+        m_bat_soh_vw->SetValue(soh); // → MetricModified() → SetSOH()
+        VALUE_LOG(TAG, "VWUP_BAT_MGMT_SOH_CAC: %f => CAC=%f, SOH=%f", value, cac, m_bat_soh_vw->AsFloat());
+      }
+      if (PollReply.FromUint16("VWUP_BAT_MGMT_SOH_CAC", value, 2)) {
+        size_t cellcount = value;
+        std::vector<float> cellsoh(cellcount);
+        float soh100 = (vweup_modelyear > 2019) ? 240.0f : 125.0f;
+        int cmods = (vweup_modelyear > 2019) ? 14 : 17;
+        for (int i = 0; i < cellcount; i++) {
+          if (PollReply.FromUint8("VWUP_BAT_MGMT_SOH_CAC", value, 4 + i)) {
+            // map sensor layout to pack layout:
+            int ci = (i % cmods) * 6 + (i / cmods);
+            cellsoh[ci] = ROUNDPREC(value / soh100 * 100.0f, 1);
+          }
+        }
+        m_bat_cell_soh->SetValue(cellsoh);
+      }
+      break;
+
+    case VWUP_BAT_MGMT_SOH_HIST:
+      if (PollReply.FromUint8("VWUP_BAT_MGMT_SOH_HIST", ivalue, 0)) {
+        // Record structure:
+        //  Byte 0 = module count (14 or 17 depending on model)
+        //  Byte 1 = history bytes per module (normally 40, may possibly grow → adapt)
+        //  Bytes 2+3 = overall history size (= count x bytes, ie 560 or 680)
+        //  Bytes 4… = history data in <byte0> module blocks of <byte1> size
+        int cmods = (vweup_modelyear > 2019) ? 14 : 17;
+        if (ivalue != cmods) {
+          VALUE_LOG(TAG, "VWUP_BAT_MGMT_SOH_HIST: SKIP: cell module count mismatch; expected=%d got=%d", cmods, ivalue);
+        }
+        else if (PollReply.FromUint8("VWUP_BAT_MGMT_SOH_HIST", ivalue, 1)) {
+          size_t histsize = ivalue;
+          std::vector<float> modsoh(histsize);
+          // Read module history: each byte represents a 3 month period, with
+          // 0xff = not yet filled byte. Initially, the first byte is identical
+          // to the nominal SOH. It isn't known yet if that persists or will be
+          // replaced once the history exceeds 10 years (39 x 3 months).
+          // To adapt to either way, we determine the first actual value index
+          // by testing if all bytes at index 0 are identical to the nominal SOH:
+          float soh100 = (vweup_modelyear > 2019) ? 240.0f : 125.0f;
+          int first_index = 1;
+          for (int i = 0; i < cmods; i++) {
+            if (PollReply.FromUint8("VWUP_BAT_MGMT_SOH_HIST", value, 4 + i*histsize)) {
+              if (value != soh100) {
+                first_index = 0;
+                break;
+              }
+            }
+          }
+          int valcnt = 0;
+          for (int i = 0; i < cmods; i++) {
+            modsoh.clear();
+            for (int j = first_index; j < histsize; j++) {
+              if (PollReply.FromUint8("VWUP_BAT_MGMT_SOH_HIST", value, 4 + i*histsize + j)) {
+                // stop at first 0xff placeholder byte:
+                if (value == 255.0f)
+                  break;
+                modsoh.resize(j-first_index+1, ROUNDPREC(value / soh100 * 100.0f, 1));
+                valcnt++;
+              }
+            }
+            // copy module history to metric:
+            m_bat_cmod_hist[i]->SetValue(modsoh);
+          }
+          VALUE_LOG(TAG, "VWUP_BAT_MGMT_SOH_HIST: histsize=%d; read %d values for %d modules = %d months", histsize, valcnt, cmods, valcnt/cmods*3);
+        }
+      }
+      break;
+
+    case VWUP_BAT_MGMT_HIST01:
+      // Info source: http://obd-amigos.linuxtech.net/files/amigos_PIDs.pm
+      if (PollReply.FromUint8("VWUP_BAT_MGMT_HIST01", value, 2) && value == 48) {
+        // collect data:
+        std::vector<float> ttm_state(48);
+        float ttm = 0, ttm_full = 0, ttm_empty = 0, ttm_hot = 0, ttm_cold = 0;
+        for (int i = 0; i < 48; i++) {
+          if (PollReply.FromUint32("VWUP_BAT_MGMT_HIST01", value, 3 + i*4)) {
+            value /= 86400;
+            ttm_state[i] = TRUNCPREC(value, 2);
+            ttm += value;
+            if (i % 6 == 0)         ttm_empty += value;
+            else if (i % 6 == 5)    ttm_full  += value;
+            if (i / 6 <= 2)         ttm_cold  += value;
+            else if (i / 6 >= 5)    ttm_hot   += value;
+          }
+        }
+
+        // update metrics:
+        VALUE_LOG(TAG, "VWUP_BAT_MGMT_HIST01: parked=%.2fd; full=%.2fd; empty=%.2fd; hot=%.2fd; cold=%.2fd",
+                  ttm, ttm_full, ttm_empty, ttm_hot, ttm_cold);
+        m_bat_time_parked->SetValue(TRUNCPREC(ttm, 2));
+        m_bat_time_parked_full->SetValue(TRUNCPREC(ttm_full, 2));
+        m_bat_time_parked_empty->SetValue(TRUNCPREC(ttm_empty, 2));
+        m_bat_time_parked_hot->SetValue(TRUNCPREC(ttm_hot, 2));
+        m_bat_time_parked_cold->SetValue(TRUNCPREC(ttm_cold, 2));
+        m_bat_time_parked_state->SetValue(ttm_state);
+      }
+      break;
+
+    case VWUP_BAT_MGMT_HIST19:
+      // Info source: http://obd-amigos.linuxtech.net/files/amigos_PIDs.pm
+      if (PollReply.FromUint8("VWUP_BAT_MGMT_HIST19", value, 0) && value == 7) {
+        // collect data:
+        float ttm = 0, ttm_charged_ac = 0, ttm_charged_dc = 0;
+        if (PollReply.FromUint32("VWUP_BAT_MGMT_HIST19", value, 1)) {
+          ttm = value;
+        }
+        if (PollReply.FromUint32("VWUP_BAT_MGMT_HIST19", value, 13)) {
+          ttm_charged_ac = value;
+        }
+        if (PollReply.FromUint32("VWUP_BAT_MGMT_HIST19", value, 17)) {
+          ttm_charged_dc = value;
+        }
+        
+        // update metrics:
+        ttm /= 8640;
+        ttm_charged_ac /= 360;
+        ttm_charged_dc /= 360;
+        VALUE_LOG(TAG, "VWUP_BAT_MGMT_HIST19: age=%.2fd; charged_ac=%.2fh, charged_dc=%.2fh",
+                  ttm, ttm_charged_ac, ttm_charged_dc);
+        m_bat_time_total->SetValue(TRUNCPREC(ttm, 2));
+        m_bat_time_charged_ac->SetValue(TRUNCPREC(ttm_charged_ac, 2));
+        m_bat_time_charged_dc->SetValue(TRUNCPREC(ttm_charged_dc, 2));
       }
       break;
 
@@ -954,6 +1299,8 @@ void OvmsVehicleVWeUp::IncomingPollReply(canbus *bus, uint16_t type, uint16_t pi
         m_chg_ccs_power->SetValue(power);
         VALUE_LOG(TAG, "VWUP_CHG_MGMT_CCS_P => %.1f", power);
 
+        // XXX CCS plug state from OBD-Amigos: V14==0?"NO":V14==1?"YES"
+
         if (IsChargeModeDC()) {
           // CCS_U and CCS_I are provided by the CCS charger with varying resolution and
           //  precision / accuracy depending on the charger type.
@@ -992,8 +1339,9 @@ void OvmsVehicleVWeUp::IncomingPollReply(canbus *bus, uint16_t type, uint16_t pi
       break;
 
     case VWUP_MOT_ELEC_SPEED:
-      if (PollReply.FromUint8("VWUP_MOT_ELEC_SPEED", value)) {
+      if (PollReply.FromUint8("VWUP_MOT_ELEC_SPEED", value) && value < 250) {
         StdMetrics.ms_v_pos_speed->SetValue(value);
+        UpdateTripOdo();
         VALUE_LOG(TAG, "VWUP_MOT_ELEC_SPEED=%f", value);
       }
       break;
@@ -1003,15 +1351,44 @@ void OvmsVehicleVWeUp::IncomingPollReply(canbus *bus, uint16_t type, uint16_t pi
         VALUE_LOG(TAG, "VWUP_MOT_ELEC_POWER_MOT=%f => %f", value, StdMetrics.ms_v_inv_power->AsFloat());
       }
       break;
-    case VWUP_MFD_ODOMETER:
-      if (PollReply.FromUint16("VWUP_MFD_ODOMETER", value)) {
-        float odo = value * 10.0f;
-        StdMetrics.ms_v_pos_odometer->SetValue(odo);
-        // Set trip reference / difference:
-        if (m_odo_start <= 0)
-          m_odo_start = odo;
-        StdMetrics.ms_v_pos_trip->SetValue(odo - m_odo_start);
-        VALUE_LOG(TAG, "VWUP_MFD_ODOMETER=%f => %f", value, odo);
+    case VWUP_MOT_ELEC_ACCEL:
+      if (PollReply.FromInt16("VWUP_MOT_ELEC_ACCEL", value)) {
+        float accel = value / 1000;
+        StdMetrics.ms_v_pos_acceleration->SetValue(accel);
+        VALUE_LOG(TAG, "VWUP_MOT_ELEC_ACCEL=%f => %f", value, accel);
+      }
+      break;
+
+    case VWUP_MOT_ELEC_STATE:
+      if (PollReply.FromUint8("VWUP_MOT_ELEC_STATE", ivalue) && ivalue != 255) {
+        VALUE_LOG(TAG, "VWUP_MOT_ELEC_STATE=%d", ivalue);
+        // 1/2=booting, 3=ready, 4=ignition on, 7=switched off
+        if (ivalue != 4) {
+          StdMetrics.ms_v_env_on->SetValue(false);
+        }
+        else if (StdMetrics.ms_v_env_on->SetValue(true)) {
+          StdMetrics.ms_v_charge_substate->SetValue("");
+          StdMetrics.ms_v_charge_state->SetValue("");
+        }
+      }
+      break;
+    case VWUP_MOT_ELEC_GEAR:
+      if (PollReply.FromInt8("VWUP_MOT_ELEC_GEAR", ivalue)) {
+        VALUE_LOG(TAG, "VWUP_MOT_ELEC_GEAR=%d", ivalue);
+        StdMetrics.ms_v_env_gear->SetValue(ivalue);
+      }
+      break;
+    case VWUP_MOT_ELEC_DRIVEMODE:
+      if (PollReply.FromUint8("VWUP_MOT_ELEC_DRIVEMODE", ivalue)) {
+        VALUE_LOG(TAG, "VWUP_MOT_ELEC_DRIVEMODE=%d", ivalue);
+        StdMetrics.ms_v_env_drivemode->SetValue(ivalue);
+      }
+      break;
+
+    case VWUP_BAT_MGMT_ODOMETER:
+      if (PollReply.FromUint24("VWUP_BAT_MGMT_ODOMETER", value, 1) && value < 10000000) {
+        StdMetrics.ms_v_pos_odometer->SetValue(value);
+        VALUE_LOG(TAG, "VWUP_BAT_MGMT_ODOMETER=%f", value);
       }
       break;
 
@@ -1021,7 +1398,7 @@ void OvmsVehicleVWeUp::IncomingPollReply(canbus *bus, uint16_t type, uint16_t pi
         int threshold = MyConfig.GetParamValueInt("xvu", "serv_warn_range", 5000);
         int old_value = StdMetrics.ms_v_env_service_range->AsInt();
         if (old_value > threshold && value <= threshold) { 
-          MyNotify.NotifyStringf("info", "serv.range", "Service range left: %d km!", value);
+          MyNotify.NotifyStringf("info", "serv.range", "Service range left: %.0f km!", value);
         }         
         StdMetrics.ms_v_env_service_range->SetValue(value);
         VALUE_LOG(TAG, "VWUP_MFD_SERV_RANGE=%f => %f", value, StdMetrics.ms_v_env_service_range->AsFloat());
@@ -1034,7 +1411,7 @@ void OvmsVehicleVWeUp::IncomingPollReply(canbus *bus, uint16_t type, uint16_t pi
         int threshold = MyConfig.GetParamValueInt("xvu", "serv_warn_days", 30);
         int old_value = ROUNDPREC((StdMetrics.ms_v_env_service_time->AsInt() - now) / 86400.0f, 0);
         if (old_value > threshold && value <= threshold) {
-          MyNotify.NotifyStringf("info", "serv.time", "Service time left: %d days!", value);
+          MyNotify.NotifyStringf("info", "serv.time", "Service time left: %.0f days!", value);
         }         
         ServiceDays -> SetValue(value);
         StdMetrics.ms_v_env_service_time->SetValue(StdMetrics.ms_m_timeutc->AsInt() + value * 86400);
@@ -1091,14 +1468,6 @@ void OvmsVehicleVWeUp::IncomingPollReply(canbus *bus, uint16_t type, uint16_t pi
       }
       break;
 
-    case VWUP_CHG_MGMT_REM:
-      // Ignore charge shutdown value of 127 to keep last estimation:
-      if (PollReply.FromUint8("VWUP_CHG_MGMT_REM", value) && value != 127) {
-        StdMetrics.ms_v_charge_duration_full->SetValue(value * 5.0f);
-        VALUE_LOG(TAG, "VWUP_CHG_MGMT_REM=%f => %f", value, StdMetrics.ms_v_charge_duration_full->AsFloat());
-      }
-      break;
-
     case VWUP_BRK_TPMS:
       if (PollReply.FromUint8("VWUP_BRK_TPMS", value, 43)) {
         std::vector<float> tpms_health(4);
@@ -1143,8 +1512,40 @@ void OvmsVehicleVWeUp::IncomingPollReply(canbus *bus, uint16_t type, uint16_t pi
       }
       break;
 
+#if 0
+    case VWUP_BAT_MGMT_HIST18:
+      // XXX OBD-Amigos: AC Ah: b21-b24, DC Ah: b29-b32, regen Ah: b5-b8, HV usage counter: U16(V2,V3), CCS usage counter: U16(V8,V9)
+      break;
+    case VWUP_CHG_HEATER_I:
+      // XXX OBD-Amigos: V1/4
+      break;
+#endif
+    case VWUP_CHG_SOCKET: // XXX OBD-Amigos: b0: plugged, b1: locked, AC socket temp: U16(V3,V4)/10-55, DC socket temp: U16(V5,V6)/10-55
+      if (PollReply.FromUint8("VWUP_CHG_SOCKET", ivalue)) {
+        bool plugstate = ivalue & 0x01;
+        bool lockstate = ivalue & 0x02;
+        VALUE_LOG(TAG, "VWUP_CHG_SOCKET plugged=%d, locked=%d", plugstate, lockstate);
+        if (plugstate != StdMetrics.ms_v_door_chargeport->AsBool()) {
+          ESP_LOGI(TAG, "OBD: chargeport changed to %s", plugstate ? "plugged" : "unplugged");
+          StdMetrics.ms_v_door_chargeport->SetValue(plugstate);
+          if (!plugstate && HasT26() && chg_workaround) {
+            ESP_LOGD(TAG, "OBD: socket unplugged in workaround mode, resetting charge current");
+            SetChargeCurrent(profile0_charge_current_old);
+//            fakestop = true;
+//            StartStopChargeT26(true);
+          }
+        }
+      }
+      break;
+#if 0
+    case VWUP_CHG_SOCK_STATS:
+      // XXX OBD-Amigos: insertions: U16(V1,V2), lockings: U16(V3,V4)
+      break;
+#endif
+
     default:
-      VALUE_LOG(TAG, "IncomingPollReply: unhandled PID %X: %s", pid, PollReply.GetHexString().c_str());
+      VALUE_LOG(TAG, "IncomingPollReply: ECU %" PRIX32 "/%" PRIX32 " unhandled PID %02X %04X: %s",
+        job.moduleid_sent, job.moduleid_rec, job.type, job.pid, PollReply.GetHexString().c_str());
       break;
   }
 }
@@ -1195,11 +1596,19 @@ void OvmsVehicleVWeUp::UpdateChargeCap(bool charging)
   //  To get a good capacity estimation, do at least three charges with each covering 60%
   //  or more normalized SOC difference.
 
-  const int checkpoint_step = 24;         // 2.4% absolute SOC diff
-  const int charged_min_valid = 272;      // 27.2% absolute SOC diff = ~30% normalized SOC diff
+  int checkpoint_step = MyConfig.GetParamValueInt("xvu", "log.chargecap.cpstep", 24);
+  if (checkpoint_step <= 0) checkpoint_step = 24;
+  int charged_min_valid = MyConfig.GetParamValueInt("xvu", "log.chargecap.minvalid", 272);
+  if (charged_min_valid <= 0) charged_min_valid = 272;
+  // 24 = 2.4% absolute SOC diff
+  // 272 = 27.2% absolute SOC diff = ~30% normalized SOC diff
+  // Note: debug/test config params, not meant to be documented
 
   static int checkpoint = 9999;
   bool log_data = false, update_caps = false, update_soh = false;
+
+  if (m_soc_abs_start == 0 || m_coulomb_charged_start == 0)
+    return;
 
   int   charge_time   = StdMetrics.ms_v_charge_time->AsInt();
   float soc_abs_diff  = BatMgmtSoCAbs->AsFloat() - m_soc_abs_start;
@@ -1215,7 +1624,7 @@ void OvmsVehicleVWeUp::UpdateChargeCap(bool charging)
   }
   if (charged >= checkpoint + checkpoint_step) {
     // next checkpoint reached:
-    checkpoint += checkpoint_step;
+    checkpoint = charged;
     log_data = true;
     if (charged >= charged_min_valid)
       update_caps = true;
@@ -1277,8 +1686,6 @@ void OvmsVehicleVWeUp::UpdateChargeCap(bool charging)
     // Gen1: 16.4 kWh net / 18.7 kWh gross, 2P102S = 50 Ah, 160 km WLTP
     float cac        = cap_ah_abs;
     float soh        = cac * 100 / ((vweup_modelyear > 2019) ? 120 :  50);
-    float range_full = soh / 100 * ((vweup_modelyear > 2019) ? 260 : 160);
-    float soc_fct    = StdMetrics.ms_v_bat_soc->AsFloat() / 100;
     
     // Log local:
     ESP_LOGI(TAG, "ChargeCap SOH update: CAC %.2f -> %.2fAh, SOH %.1f -> %.1f%%; "
@@ -1300,38 +1707,6 @@ void OvmsVehicleVWeUp::UpdateChargeCap(bool charging)
     }
 
     // Update metrics:
-    StdMetrics.ms_v_bat_cac->SetValue(cac);
-    StdMetrics.ms_v_bat_soh->SetValue(soh);
-    StdMetrics.ms_v_bat_range_full->SetValue(range_full);
-    StdMetrics.ms_v_bat_range_ideal->SetValue(range_full * soc_fct);
+    m_bat_soh_charge->SetValue(soh); // → MetricModified() → SetSOH()
   }
-}
-
-
-/**
- * UpdateChargeParams: update charge SOC limit and charge mode
- */
-void OvmsVehicleVWeUp::UpdateChargeParams()
-{
-  bool timermode = StdMetrics.ms_v_charge_timermode->AsBool();
-  int soc = StdMetrics.ms_v_bat_soc->AsInt();
-  int socmin = m_chg_timer_socmin->AsInt();
-  int socmax = m_chg_timer_socmax->AsInt();
-
-  // Set v.c.limit.soc to either min or max SOC, or 100% depending on the state:
-  int soclim = 100;
-  if (timermode)
-  {
-    if (soc < socmin)
-      soclim = socmin;
-    else if (soc < socmax)
-      soclim = socmax;
-  }
-  StdMetrics.ms_v_charge_limit_soc->SetValue(soclim);
-
-  // Derive charge mode from final SOC destination:
-  if (soclim == 100 || socmax == 100)
-    StdMetrics.ms_v_charge_mode->SetValue("range");
-  else
-    StdMetrics.ms_v_charge_mode->SetValue("standard");
 }

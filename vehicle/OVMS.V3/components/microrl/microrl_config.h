@@ -21,7 +21,7 @@ typed in command line exceed this value, then prints message about it and
 command line not to be parced and 'execute' callback will not calls.
 Token is word separate by white space, for example 3 token line:
 "IRin> set mode test" */
-#define _COMMAND_TOKEN_NMB 16
+#define _COMMAND_TOKEN_NMB 128
 
 /*
 Define you prompt string here. You can use colors escape code, for highlight you prompt,
@@ -51,7 +51,7 @@ prints message about it and the command line is not parsed and 'execute'
 callback is not called.
 Quoting protects whitespace, for example 2 quoted tokens:
 "IRin> set wifi 'Home Net' 'this is a secret'" */
-#define _QUOTED_TOKEN_NMB 2
+#define _QUOTED_TOKEN_NMB 10
 
 /*Define it, if you wanna use history. It s work's like bash history, and
 set stored value to cmdline, if UP and DOWN key pressed. Using history add

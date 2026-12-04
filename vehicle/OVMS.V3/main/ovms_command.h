@@ -52,11 +52,12 @@
 #define COMMAND_RESULT_VERBOSE    65535
 
 class OvmsWriter;
+class OvmsCommandTask;
 class OvmsCommand;
 class OvmsCommandMap;
 class LogBuffers;
-typedef std::map<TaskHandle_t, LogBuffers*> PartialLogs;
 typedef bool (*InsertCallback)(OvmsWriter* writer, void* userData, char);
+typedef void (*TerminationCallback)(OvmsWriter* writer, void* userData);
 
 class OvmsWriter
   {
@@ -66,10 +67,11 @@ class OvmsWriter
 
   public:
     virtual int puts(const char* s) { return 0; }
-    virtual int printf(const char* fmt, ...) { return 0; }
+    virtual int printf(const char* fmt, ...) __attribute__ ((format (printf, 2, 3))) { return 0; }
     virtual ssize_t write(const void *buf, size_t nbyte) { return 0; }
-    virtual char** SetCompletion(int index, const char* token) { return NULL; }
-    virtual char** GetCompletions() { return NULL; }
+    virtual char** SetCompletion(int index, const char* token, bool isfinal = true) { return NULL; }
+    virtual char** GetCompletions(int &common_len, bool &finished ) { return NULL; }
+    virtual void SetCommand(OvmsCommand* cmd) { return; }
     virtual void SetArgv(const char* const* argv) { return; }
     virtual const char* const* GetArgv() { return NULL; }
     virtual void Log(LogBuffers* message) {};
@@ -79,6 +81,28 @@ class OvmsWriter
     void DeregisterInsertCallback(InsertCallback cb);
     virtual void finalise() {}
     virtual void ProcessChar(char c) {}
+
+  public:
+    // Termination handler registry, parallel to the insert callback registry.
+    // An interactive command that has taken over the session input (by
+    // registering an insert callback) may also register a termination handler.
+    // A console invokes RunTerminationCallback() during teardown — before it
+    // frees any transport it owns — so the command can release resources or stop
+    // background tasks while this writer is still valid. At most one handler is
+    // active at a time (input is owned by a single interactive command). The
+    // handler must block until cleanup is complete (e.g. a follow-mode task must
+    // be joined) so the writer is safe to free once it returns.
+    void RegisterTerminationCallback(TerminationCallback cb, void* ctx);
+    void DeregisterTerminationCallback(TerminationCallback cb);
+    void RunTerminationCallback();
+    bool HasTerminationCallback(TerminationCallback cb) { return m_termination == cb; }
+    bool HasFollowModeTask();    // a follow-mode command task is still bound (sentinel test only)
+    bool StopFollowModeTask();   // atomically request a bound follow-mode task to stop; false if none
+
+  public:
+    // Used to notify the writer of a migration of a file within the VFS
+    virtual const std::string GetPath() { return std::string(""); }
+    virtual void SetPath(const std::string& path) {}
 
   public:
     bool IsSecure();
@@ -93,6 +117,12 @@ class OvmsWriter
     InsertCallback m_insert;
     void* m_userData;
     bool m_monitoring;
+    // Both volatile (read/written cross-task); m_termination is the sentinel:
+    // it is set last and cleared last, so whenever it is non-NULL, m_termData
+    // is valid. Teardown-vs-self-exit races are resolved by termination_mux
+    // in ovms_command.cpp.
+    volatile TerminationCallback m_termination;   // active interactive-command teardown handler, or NULL
+    void* volatile m_termData;
   };
 
 template <typename T>
@@ -104,17 +134,17 @@ class NameMap : public std::map<std::string, T>
       size_t len = strlen(token);
       const T* found = NULL;
       for (typename NameMap<T>::const_iterator it = NameMap<T>::begin(); it != NameMap<T>::end(); ++it)
-	{
-	if (it->first.compare(0, len, token) == 0)
-	  {
-	  if (len == it->first.length())
-	    return &it->second;
-	  if (found)
-	    return NULL;
-	  else
-	    found = &it->second;
-	  }
-	}
+        {
+        if (it->first.compare(0, len, token) == 0)
+          {
+          if (len == it->first.length())
+            return &it->second;
+          if (found)
+            return NULL;
+          else
+            found = &it->second;
+          }
+        }
       return found;
       }
 
@@ -141,19 +171,19 @@ class NameMap : public std::map<std::string, T>
     int Validate(OvmsWriter* writer, int argc, const char* token, bool complete) const
       {
       if (complete)
-	{
-	if (!GetCompletion(writer, token))
-	  return -1;
-	}
+        {
+        if (!GetCompletion(writer, token))
+          return -1;
+        }
       else
-	{
-	if (FindUniquePrefix(token) == NULL)
-	  {
+        {
+        if (FindUniquePrefix(token) == NULL)
+          {
           if (strcmp(token, "?") != 0)
             writer->printf("Error: %s is not defined\n", token);
-	  return -1;
-	  }
-	}
+          return -1;
+          }
+        }
       return argc;
       }
   };
@@ -167,17 +197,17 @@ class CNameMap : public std::map<const char*, T, CmpStrOp>
       size_t len = strlen(token);
       const T* found = NULL;
       for (typename CNameMap<T>::const_iterator it = CNameMap<T>::begin(); it != CNameMap<T>::end(); ++it)
-	{
-	if (strncmp(it->first, token, len) == 0)
-	  {
-	  if (len == strlen(it->first))
-	    return &it->second;
-	  if (found)
-	    return NULL;
-	  else
-	    found = &it->second;
-	  }
-	}
+        {
+        if (strncmp(it->first, token, len) == 0)
+          {
+          if (len == strlen(it->first))
+            return &it->second;
+          if (found)
+            return NULL;
+          else
+            found = &it->second;
+          }
+        }
       return found;
       }
 
@@ -204,35 +234,44 @@ class CNameMap : public std::map<const char*, T, CmpStrOp>
     int Validate(OvmsWriter* writer, int argc, const char* token, bool complete) const
       {
       if (complete)
-	{
-	if (!GetCompletion(writer, token))
-	  return -1;
-	}
+        {
+        if (!GetCompletion(writer, token))
+          return -1;
+        }
       else
-	{
-	if (FindUniquePrefix(token) == NULL)
-	  {
+        {
+        if (FindUniquePrefix(token) == NULL)
+          {
           if (strcmp(token, "?") != 0)
             writer->printf("Error: %s is not defined\n", token);
-	  return -1;
-	  }
-	}
+          return -1;
+          }
+        }
       return argc;
       }
   };
 
 struct CompareCharPtr
   {
-  bool operator()(const char* a, const char* b);
+  bool operator()(const char* a, const char* b) const;
+  bool operator()(const std::string& a, const char* b) const;
+  bool operator()(const std::string& a, const std::string& b) const;
   };
 
-class OvmsCommandMap : public std::map<const char*, OvmsCommand*, CompareCharPtr>
+class OvmsCommandMap : public std::map<std::string, OvmsCommand*, CompareCharPtr>
   {
   public:
     OvmsCommand* FindUniquePrefix(const char* key);
     OvmsCommand* FindCommand(const char* key);
     char** GetCompletion(OvmsWriter* writer, const char* token);
   };
+enum class OvmsCommandType : short {
+  System,
+  SystemAllowUserCmd,
+  SystemAllowUsrDir,
+  SystemUsrDir,
+  User
+};
 
 typedef std::function<void(int, OvmsWriter*, OvmsCommand*, int, const char* const*)> OvmsCommandExecuteCallback_t;
 typedef std::function<int(OvmsWriter*, OvmsCommand*, int, const char* const*, bool)> OvmsCommandValidateCallback_t;
@@ -244,44 +283,54 @@ typedef std::function<int(OvmsWriter*, OvmsCommand*, int, const char* const*, bo
 class OvmsCommand : public ExternalRamAllocated
   {
   public:
-    OvmsCommand();
+    OvmsCommand(OvmsCommandType type = OvmsCommandType::System);
     OvmsCommand(const char* name, const char* title,
                 OvmsCommandExecuteCallback_t execute,
                 const char *usage, int min, int max, bool secure,
-                OvmsCommandValidateCallback_t validate);
+                OvmsCommandValidateCallback_t validate,
+                OvmsCommandType type);
     virtual ~OvmsCommand();
 
   public:
     OvmsCommand* RegisterCommand(const char* name, const char* title,
                                  OvmsCommandExecuteCallback_t execute = NULL,
                                  const char *usage = "", int min = 0, int max = 0, bool secure = true,
-                                 OvmsCommandValidateCallback_t validate = NULL);
+                                 OvmsCommandValidateCallback_t validate = NULL,
+                                 OvmsCommandType type = OvmsCommandType::System);
     bool UnregisterCommand(const char* name = NULL);
     const char* GetName();
     const char* GetTitle();
     const char* GetUsage(OvmsWriter* writer);
-    char ** Complete(OvmsWriter* writer, int argc, const char * const * argv);
+
+    std::string GetFullName();
+    OvmsCommandType GetType()
+    { return m_type; }
+
+    char ** Complete(OvmsWriter* writer, int argc, const char * const * argv, int &common_len, bool &finished);
     void Execute(int verbosity, OvmsWriter* writer, int argc, const char * const * argv);
     OvmsCommand* GetParent();
     OvmsCommand* FindCommand(const char* name);
     bool IsSecure() { return m_secure; }
     void Display(OvmsWriter* writer, int level);
+    void PutUsage(OvmsWriter* writer);
+
+    void UpdateCommand(const char *title,
+         const char *usage = "", int min = 0, int max = 0, bool secure = true);
 
   private:
-    void PutUsage(OvmsWriter* writer);
     void ExpandUsage(const char* templ, OvmsWriter* writer, std::string& result);
-
   protected:
-    const char* m_name;
-    const char* m_title;
+    std::string m_name;
+    std::string m_title;
     OvmsCommandExecuteCallback_t m_execute;
     OvmsCommandValidateCallback_t m_validate;
-    const char* m_usage_template;
+    std::string m_usage_template;
     int m_min;
     int m_max;
     bool m_secure;
     OvmsCommandMap m_children;
     OvmsCommand* m_parent;
+    OvmsCommandType m_type;
   };
 
 
@@ -302,8 +351,10 @@ class OvmsCommandTask : public TaskBase
     virtual OvmsCommandState_t Prepare();
     bool Run();
     static bool Terminator(OvmsWriter* writer, void* userdata, char ch);
+    static void TerminationHandler(OvmsWriter* writer, void* userdata);
     bool IsRunning() { return m_state == OCS_RunLoop; }
     bool IsTerminated() { return m_state == OCS_StopRequested; }
+    void RequestStop() { m_state = OCS_StopRequested; }
 
   protected:
     int verbosity;
@@ -311,7 +362,7 @@ class OvmsCommandTask : public TaskBase
     OvmsCommand* cmd;
     int argc;
     char** argv;
-    OvmsCommandState_t m_state;
+    volatile OvmsCommandState_t m_state;
   };
 
 class OvmsCommandApp : public OvmsWriter
@@ -323,20 +374,22 @@ class OvmsCommandApp : public OvmsWriter
   public:
     OvmsCommand* RegisterCommand(const char* name, const char* title,
                                  OvmsCommandExecuteCallback_t execute = NULL,
-                                 const char *usage = "", int min = 0, int max = 0, bool secure = true);
+                                 const char *usage = "", int min = 0, int max = 0, bool secure = true,
+                                 OvmsCommandValidateCallback_t validate = NULL,
+                                 OvmsCommandType type = OvmsCommandType::System);
     bool UnregisterCommand(const char* name);
     OvmsCommand* FindCommand(const char* name);
-    OvmsCommand* FindCommandFullName(const char* name);
+    OvmsCommand* FindCommandFullName(const char* name, bool allow_create_user= false);
+    OvmsCommand* CheckCreateUsr(const char* name, OvmsCommand *command);
     void RegisterConsole(OvmsWriter* writer);
     void DeregisterConsole(OvmsWriter* writer);
-    int Log(const char* fmt, ...);
-    int Log(const char* fmt, va_list args);
-    int LogPartial(const char* fmt, ...);
+    int Log(const char* fmt, ...) __attribute__ ((format (printf, 2, 3)));
+    int Log(const char* fmt, va_list args) __attribute__ ((format (printf, 2, 0)));
     int HexDump(const char* tag, const char* prefix, const char* data, size_t length, size_t colsize=16);
     void Display(OvmsWriter* writer);
 
   public:
-    char ** Complete(OvmsWriter* writer, int argc, const char * const * argv);
+    char ** Complete(OvmsWriter* writer, int argc, const char * const * argv, int &common_len, bool &finished);
     void Execute(int verbosity, OvmsWriter* writer, int argc, const char * const * argv);
 
   public:
@@ -358,21 +411,25 @@ class OvmsCommandApp : public OvmsWriter
     bool CycleLogfile();
     void ReadConfig();
 
+    OvmsCommand* CheckCreateUsr(OvmsCommand *, bool allow_create_user);
   private:
-    int LogBuffer(LogBuffers* lb, const char* fmt, va_list args);
+    int LogBuffer(LogBuffers* lb, const char* fmt, va_list args) __attribute__ ((format (printf, 3, 0)));
 
   public:
     void Log(LogBuffers* message);
 
   private:
     OvmsCommand m_root;
+
     typedef std::set<OvmsWriter*> ConsoleSet;
-    ConsoleSet m_consoles;
-    PartialLogs m_partials;
+    ConsoleSet m_consoles;                          // set of registered consoles (= log receivers)
+    OvmsMutex m_consoles_mutex;                     // m_consoles access synchronization
+
     FILE* m_logfile;
     std::string m_logfile_path;
     size_t m_logfile_size;
     size_t m_logfile_maxsize;
+    int m_logfile_syncperiod;
     TaskHandle_t m_logtask;
     OvmsMutex m_logtask_mutex;
     QueueHandle_t m_logtask_queue;
@@ -385,6 +442,49 @@ class OvmsCommandApp : public OvmsWriter
 
   public:
     TaskHandle_t m_expiretask;
+  };
+
+// Utility class to help with completion where there are '-' options
+class option_completer_t
+  {
+  private:
+    OvmsWriter *m_writer;
+    bool m_complete;
+    bool m_valid;
+    int m_complete_idx;
+    bool m_found_param;
+    int m_final_posn;
+    int m_argc;
+    const char * const* m_argv;
+
+  public:
+    option_completer_t(OvmsWriter *writer, bool complete, int argc, const char * const* argv)
+    : m_writer(writer),
+      m_complete(complete),
+      m_valid(false),
+      m_complete_idx(0),
+      m_found_param(false),
+      m_argc(argc),
+      m_argv(argv)
+      {
+      }
+    /** Check if the param is there / needs completion.
+     */
+    bool check_param(char param, bool has_more = false);
+
+    // Return the (0 based) current completion parameter # (without '-' options).
+    int param_index();
+
+    bool do_return()
+      {
+      if (m_complete_idx > 0)
+        return true;
+      return m_complete && (m_valid || m_found_param);
+      }
+    int return_val()
+      {
+      return m_valid ? m_argc : -1;
+      }
   };
 
 extern OvmsCommandApp MyCommandApp;

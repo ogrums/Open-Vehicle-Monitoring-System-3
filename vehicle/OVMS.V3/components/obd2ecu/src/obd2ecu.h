@@ -84,16 +84,24 @@ class obd2ecu : public pcp, public InternalRamAllocated
   public:
     virtual void SetPowerMode(PowerMode powermode);
 
-  public:
+  protected:
+    OvmsMutex m_map_mutex;
+    PidMap m_pidmap;
+    TaskHandle_t m_task;
     canbus* m_can;
     QueueHandle_t m_rxqueue;
-    TaskHandle_t m_task;
+  public:
     time_t m_starttime;
-    PidMap m_pidmap;
     uint32_t m_supported_01_20;  // bitmap of PIDs configured 0x01 through 0x20
     uint32_t m_supported_21_40;  // bitmap of PIDs configured 0x21 through 0x40
 
   public:
+    void NotifyStartup();
+    void NotifyShutdown();
+    void DumpMap( std::vector<string> &dump, int pid = -1);
+
+    void ProcessFrames();
+
     void IncomingFrame(CAN_frame_t* p_frame);
     void LoadMap();
     void ClearMap();
@@ -101,6 +109,7 @@ class obd2ecu : public pcp, public InternalRamAllocated
 
   protected:
     void FillFrame(CAN_frame_t *frame,int reply,uint8_t pid,float data,uint8_t format);
+    void ECURxCallback(const CAN_frame_t* frame, bool success);
   };
   
 class obd2ecuInit

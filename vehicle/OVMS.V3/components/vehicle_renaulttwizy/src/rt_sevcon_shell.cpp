@@ -108,9 +108,9 @@ struct sdo_buffer
       txt[i] = 0;
     
     if (show_txt)
-      writer->printf("dec=%d hex=0x%0*x str='%s'", num, MIN(size,4)*2, num, txt);
+      writer->printf("dec=%" PRId32 " hex=0x%0*" PRIx32 " str='%s'", num, MIN(size,4)*2, num, txt);
     else
-      writer->printf("dec=%d hex=0x%0*x", num, MIN(size,4)*2, num);
+      writer->printf("dec=%" PRId32 " hex=0x%0*" PRIx32, num, MIN(size,4)*2, num);
   }
 };
 
@@ -191,10 +191,10 @@ void SevconClient::shell_cfg_write(int verbosity, OvmsWriter* writer, OvmsComman
   switch (writeval.type)
   {
     case 'H':
-      writer->printf("Write 0x%04x.%02x: hex=0x%08x => ", index, subindex, writeval.num);
+      writer->printf("Write 0x%04x.%02x: hex=0x%08" PRIx32 " => ", index, subindex, writeval.num);
       break;
     case 'D':
-      writer->printf("Write 0x%04x.%02x: dec=%d => ", index, subindex, writeval.num);
+      writer->printf("Write 0x%04x.%02x: dec=%" PRId32 " => ", index, subindex, writeval.num);
       break;
     default:
       writer->printf("Write 0x%04x.%02x: str='%s' => ", index, subindex, writeval.txt);
@@ -267,6 +267,7 @@ void SevconClient::shell_cfg_set(int verbosity, OvmsWriter* writer, OvmsCommand*
   // execute:
   
   if (key > 0) {
+    auto lock = MyConfig.Lock();
     
     // store:
     if (!me->SetParamProfile(key, profile)) {
@@ -312,7 +313,7 @@ void SevconClient::shell_cfg_set(int verbosity, OvmsWriter* writer, OvmsCommand*
       else if (res == COR_ERR_StateChangeFailed)
         writer->puts("Live tuning changed, base tuning needs STOP mode");
       else
-        writer->printf("ERROR: %s\n", me->GetResultString(res));
+        writer->printf("ERROR: %s\n", me->GetResultString(res).c_str());
     }
   }
 
@@ -509,6 +510,7 @@ void SevconClient::shell_cfg_save(int verbosity, OvmsWriter* writer, OvmsCommand
     me->m_drivemode.unsaved = 0;
 
     // make destination new current:
+    auto lock = MyConfig.Lock();
     if (me->m_drivemode.profile_cfgmode == me->m_drivemode.profile_ws) {
       me->m_drivemode.profile_cfgmode = key;
       MyConfig.SetParamValueInt("xrt", "profile_cfgmode", me->m_drivemode.profile_cfgmode);

@@ -33,11 +33,12 @@
 #define __WEBSERVER_H__
 
 #include <forward_list>
-#include <iterator>
 #include <vector>
-#include <memory>
 #include <utility>
 #include <map>
+#include <set>
+#include <string>
+#include <ostream>
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/timers.h"
@@ -50,7 +51,14 @@
 #include "ovms_shell.h"
 #include "ovms_netmanager.h"
 #include "ovms_utils.h"
+
 #include "log_buffers.h"
+#include "vehicle.h"
+
+// The setup wizard currently is tailored to be used with a WiFi enabled module:
+#ifdef CONFIG_OVMS_COMP_WIFI
+#define WEBSRV_HAVE_SETUPWIZARD 1
+#endif
 
 #define OVMS_GLOBAL_AUTH_FILE     "/store/.htpasswd"
 
@@ -150,7 +158,7 @@ struct PageContext : public ExternalRamAllocated
   void print(const std::string text);
   void print(const extram::string text);
   void print(const char* text);
-  void printf(const char *fmt, ...);
+  void printf(const char *fmt, ...) __attribute__ ((format (printf, 2, 3)));
   void done();
   void panel_start(const char* type, const char* title);
   void panel_end(const char* footer="");
@@ -326,23 +334,75 @@ class HttpDataSender : public MgHandler
 
 
 /**
- * HttpStringSender transmits a std::string in HTTP chunks of XFER_CHUNK_SIZE size.
+ * HttpStringSenderT transmits a string in HTTP chunks of XFER_CHUNK_SIZE size.
  * Note: the string is deleted after transmission.
+ *
+ * Two instantiations are provided: HttpStringSender for a std::string, and
+ * HttpExtRamStringSender for an extram::string. Prefer the latter for file-sized
+ * bodies: the sender takes ownership of the buffer the body was loaded into and
+ * emits it in place, so serving a large body needs no second full-size allocation.
  */
-class HttpStringSender : public MgHandler
+template <class StringType>
+class HttpStringSenderT : public MgHandler
 {
   public:
-    HttpStringSender(mg_connection* nc, std::string* msg, bool keepalive=true);
-    ~HttpStringSender();
+    HttpStringSenderT(mg_connection* nc, StringType* msg, bool keepalive=true)
+      : MgHandler(nc)
+    {
+      m_msg = msg;
+      m_sent = 0;
+      m_keepalive = keepalive;
+      ESP_EARLY_LOGV("webserver", "HttpStringSender[%p]: init msg=%p, %d bytes", nc, m_msg, m_msg->size());
+    }
+    ~HttpStringSenderT()
+    {
+      if (m_sent < m_msg->size()) {
+        ESP_EARLY_LOGV("webserver", "HttpStringSender[%p]: abort msg=%p, %d bytes sent", m_nc, m_msg, m_sent);
+      }
+      delete m_msg;
+    }
 
   public:
-    int HandleEvent(int ev, void* p);
+    int HandleEvent(int ev, void* p)
+    {
+      switch (ev)
+      {
+        case MG_EV_SEND:          // last transmission has finished
+        {
+          if (m_sent < m_msg->size()) {
+            // send next chunk:
+            size_t remain = m_msg->size() - m_sent;
+            size_t len = (remain < (size_t) XFER_CHUNK_SIZE) ? remain : (size_t) XFER_CHUNK_SIZE;
+            mg_send_http_chunk(m_nc, (const char*) m_msg->data() + m_sent, len);
+            m_sent += len;
+            ESP_EARLY_LOGV("webserver", "HttpStringSender[%p] msg=%p sent %d/%d", m_nc, m_msg, m_sent, m_msg->size());
+          }
+          else {
+            // done:
+            if (!m_keepalive)
+              m_nc->flags |= MG_F_SEND_AND_CLOSE;
+            mg_send_http_chunk(m_nc, "", 0);
+            ESP_EARLY_LOGV("webserver", "HttpStringSender[%p]: done msg=%p, %d bytes sent", m_nc, m_msg, m_sent);
+            delete this;
+          }
+        }
+        break;
+
+        default:
+          break;
+      }
+
+      return ev;
+    }
 
   public:
-    std::string*              m_msg = NULL;           // pointer to data
+    StringType*               m_msg = NULL;           // pointer to data
     size_t                    m_sent = 0;             // size sent up to now
     bool                      m_keepalive = false;    // false = close connection when done
 };
+
+typedef HttpStringSenderT<std::string>      HttpStringSender;
+typedef HttpStringSenderT<extram::string>   HttpExtRamStringSender;
 
 
 /**
@@ -362,6 +422,8 @@ enum WebSocketTxJobType
   WSTX_Config,                // payload: config (todo)
   WSTX_Notify,                // payload: notification
   WSTX_LogBuffers,            // payload: logbuffers
+  WSTX_UnitMetricUpdate,      // payload: -
+  WSTX_UnitPrefsUpdate,       // payload: -
 };
 
 struct WebSocketTxJob
@@ -387,7 +449,7 @@ struct WebSocketTxTodo
 class WebSocketHandler : public MgHandler, public OvmsWriter
 {
   public:
-    WebSocketHandler(mg_connection* nc, size_t slot, size_t modifier, size_t reader);
+    WebSocketHandler(mg_connection* nc, size_t slot, size_t modifier, size_t reader, size_t txqueuesize);
     ~WebSocketHandler();
 
   public:
@@ -401,11 +463,16 @@ class WebSocketHandler : public MgHandler, public OvmsWriter
     void ProcessTxJob();
     int HandleEvent(int ev, void* p);
     void HandleIncomingMsg(std::string msg);
+    void LogStatus();
 
   public:
     void Subscribe(std::string topic);
     void Unsubscribe(std::string topic);
     bool IsSubscribedTo(std::string topic);
+
+    void SubscriptionChanged();
+    void UnitsCheckSubscribe();
+    void UnitsCheckVehicleSubscribe();
 
   // OvmsWriter:
   public:
@@ -416,14 +483,15 @@ class WebSocketHandler : public MgHandler, public OvmsWriter
     size_t                    m_modifier = 0;         // "our" metrics modifier
     size_t                    m_reader = 0;           // "our" notification reader id
     QueueHandle_t             m_jobqueue = NULL;
-    uint32_t                  m_jobqueue_overflow_status = 0;
-    uint32_t                  m_jobqueue_overflow_logged = 0;
     uint32_t                  m_jobqueue_overflow_dropcnt = 0;
-    uint32_t                  m_jobqueue_overflow_dropcntref = 0;
+    uint32_t                  m_jobqueue_overflow_logged = 0;
     WebSocketTxJob            m_job = {};
     int                       m_sent = 0;
     int                       m_ack = 0;
+    int                       m_last = 0;             // last entry sent up
     std::set<std::string>     m_subscriptions;
+    bool                      m_units_subscribed;
+    bool                      m_units_prefs_subscribed;
 };
 
 struct WebSocketSlot
@@ -464,10 +532,43 @@ class HttpCommandStream : public OvmsShell, public MgHandler
     void Initialize(bool print);
     virtual bool IsInteractive() { return false; }
     int puts(const char* s);
-    int printf(const char* fmt, ...);
+    int printf(const char* fmt, ...) __attribute__ ((format (printf, 2, 3)));
     ssize_t write(const void *buf, size_t nbyte);
     void Log(LogBuffers* message);
 };
+
+
+#ifdef CONFIG_OVMS_COMP_OTA
+/**
+ * HttpFirmwareUpload: receive a streamed multipart firmware upload and flash it
+ *  directly into the inactive OTA partition (no SD card needed).
+ *
+ * Created by EventHandler() on an authorized MG_EV_HTTP_MULTIPART_REQUEST for the
+ *  upload endpoint; it then consumes the MG_EV_HTTP_PART_* events, feeding the
+ *  image to MyOTA.StreamFlash*(). The firmware part is the first part carrying a
+ *  filename; other form fields are ignored.
+ */
+class HttpFirmwareUpload : public MgHandler
+{
+  public:
+    HttpFirmwareUpload(mg_connection* nc, size_t expected_size = 0);
+    ~HttpFirmwareUpload();
+
+  public:
+    int HandleEvent(int ev, void* p);
+
+  protected:
+    void Respond(int code, const std::string& text);
+
+  protected:
+    bool                      m_flashing = false;     // a StreamFlash session is open
+    bool                      m_responded = false;    // HTTP response already sent
+    bool                      m_ok = false;           // image received & flashed
+    size_t                    m_expected = 0;         // image size from ?size= (0 = unknown)
+    size_t                    m_size = 0;             // bytes received for the image
+    std::string               m_target;               // target partition label (on success)
+};
+#endif // CONFIG_OVMS_COMP_OTA
 
 
 
@@ -477,7 +578,7 @@ class HttpCommandStream : public OvmsShell, public MgHandler
  * Register custom page handlers through the RegisterPage() API.
  */
 
-class OvmsWebServer : public ExternalRamAllocated
+class OvmsWebServer : public ExternalRamAllocated, MongooseClient
 {
   public:
     OvmsWebServer();
@@ -515,6 +616,11 @@ class OvmsWebServer : public ExternalRamAllocated
     user_session* GetSession(http_message *hm);
     void CheckSessions(void);
     static bool CheckLogin(std::string username, std::string password);
+#ifdef CONFIG_OVMS_COMP_OTA
+    // Authorize a multipart request (e.g. firmware upload). Multipart requests
+    // bypass PageEntry::Serve, so the cookie/apikey auth is re-checked here.
+    bool AuthorizeMultipart(http_message *hm);
+#endif
 
   public:
     WebSocketHandler* CreateWebSocketHandler(mg_connection* nc);
@@ -531,7 +637,7 @@ class OvmsWebServer : public ExternalRamAllocated
     static void HandleLogin(PageEntry_t& p, PageContext_t& c);
     static void HandleLogout(PageEntry_t& p, PageContext_t& c);
     static void OutputReboot(PageEntry_t& p, PageContext_t& c);
-    static void OutputReconnect(PageEntry_t& p, PageContext_t& c, const char* info=NULL);
+    static void OutputReconnect(PageEntry_t& p, PageContext_t& c, const char* info=NULL, const char* cmd=NULL);
 
   public:
     static void HandleStatus(PageEntry_t& p, PageContext_t& c);
@@ -539,11 +645,13 @@ class OvmsWebServer : public ExternalRamAllocated
     static void HandleFile(PageEntry_t& p, PageContext_t& c);
     static void HandleShell(PageEntry_t& p, PageContext_t& c);
     static void HandleDashboard(PageEntry_t& p, PageContext_t& c);
+    static void HandleMetrics(PageEntry_t& p, PageContext_t& c);
     static void HandleBmsCellMonitor(PageEntry_t& p, PageContext_t& c);
     static void HandleCfgBrakelight(PageEntry_t& p, PageContext_t& c);
     static void HandleEditor(PageEntry_t& p, PageContext_t& c);
     static void HandleCfgPassword(PageEntry_t& p, PageContext_t& c);
-    static void HandleCfgVehicle(PageEntry_t& p, PageContext_t& c);
+    static void HandleCfgVehicle(PageEntry_t& p, PageContext_t& c);    
+    static void HandleCfgPreconditionSchedule(PageEntry_t& p, PageContext_t& c);
     static void HandleCfgModem(PageEntry_t& p, PageContext_t& c);
     static void HandleCfgServerV2(PageEntry_t& p, PageContext_t& c);
     static void HandleCfgServerV3(PageEntry_t& p, PageContext_t& c);
@@ -559,11 +667,13 @@ class OvmsWebServer : public ExternalRamAllocated
       std::string& warn, std::string& error, int pass_minlen);
     static void HandleCfgAutoInit(PageEntry_t& p, PageContext_t& c);
     static void HandleCfgFirmware(PageEntry_t& p, PageContext_t& c);
+    static void HandleCfgPartitioning(PageEntry_t& p, PageContext_t& c);
     static void HandleCfgLogging(PageEntry_t& p, PageContext_t& c);
     static void HandleCfgLocations(PageEntry_t& p, PageContext_t& c);
     static void HandleCfgBackup(PageEntry_t& p, PageContext_t& c);
     static void HandleCfgPlugins(PageEntry_t& p, PageContext_t& c);
 
+#ifdef WEBSRV_HAVE_SETUPWIZARD
   public:
     void CfgInitStartup();
     static void HandleCfgInit(PageEntry_t& p, PageContext_t& c);
@@ -574,6 +684,7 @@ class OvmsWebServer : public ExternalRamAllocated
     std::string CfgInit3(PageEntry_t& p, PageContext_t& c, std::string step);
     std::string CfgInit4(PageEntry_t& p, PageContext_t& c, std::string step);
     std::string CfgInit5(PageEntry_t& p, PageContext_t& c, std::string step);
+#endif // WEBSRV_HAVE_SETUPWIZARD
 
 
   public:
@@ -594,14 +705,90 @@ class OvmsWebServer : public ExternalRamAllocated
     size_t                    m_client_cnt;                 // number of active WebSocket clients
     SemaphoreHandle_t         m_client_mutex;
     WebSocketSlots            m_client_slots;
+    size_t                    m_client_txqueuesize;         // size of WebSocketTxJob queue (config http.server ws.txqueuesize)
     QueueHandle_t             m_client_backlog;
     TimerHandle_t             m_update_ticker;
 
     int                       m_init_timeout;
-    int                       m_restart_countdown;
+    int                       m_shutdown_countdown;
+    uint32_t                  m_tick;
 };
 
 extern OvmsWebServer MyWebServer;
+
+/** Dashboard Gauge generator.
+ * Handles unit conversions.
+ */
+struct dash_gauge_t {
+protected:
+  struct dash_plot_band_t {
+    std::string colour;
+    float min_value, max_value;
+  };
+  std::string title_prefix;
+  metric_unit_t user_unit, base_unit;
+  float min_value, max_value, tick_value;
+  bool has_tick;
+  std::vector<dash_plot_band_t> bands;
+  void DoAddBand( const std::string &colour, float minValue, float maxValue, bool round, float roundValue);
+public:
+
+  /**
+   * @param titlePrefix The title/caption prefix (to the unit)
+   * @param defUnit  The unit used as a default for these metrics.
+   * @param group    (Optional) The group of units it belong to.
+   */
+  dash_gauge_t(const char *titlePrefix, metric_unit_t defUnit, metric_group_t group = GrpNone);
+  /**
+   * Convert a unit to the user unit.
+   */
+  float UntConvert( float inValue ) const;
+  /**
+   * Convert a unit to the user unit with rounding to the nearest value.
+   */
+  float UntConvert( float inValue, float roundValue ) const;
+  /**
+   * Set the minimum and maximum values for the gauge (in original units).
+   */
+  void SetMinMax( float minValue, float maxValue);
+  /**
+   * Set the minimum and maximum values for the gauge (in original units) including
+   * rounding to the nearest value.
+   */
+  void SetMinMax( float minValue, float maxValue, float roundValue);
+  /**
+   * Set the tickmark intervals (in original units).
+   */
+  void SetTick( float tickValue);
+  /**
+   * Set the tickmark intervals (in original units) with rounding to nearest.
+   */
+  void SetTick( float tickValue, float roundValue);
+  /** Zero the minimum.  Used when 0 cannot be originally used as a minimum.
+   */
+  inline void ZeroMin() { if (max_value > 0) min_value = 0; }
+
+  /** Add a colour band to the gauge.
+   */
+  inline void AddBand( const std::string &colour, float minValue, float maxValue)
+  {
+    DoAddBand(colour, minValue, maxValue, false, 0);
+  }
+  /** Add a colour band to the gauge with rounding to the nearest value.
+   */
+  inline void AddBand( const std::string &colour, float minValue, float maxValue, float roundValue)
+  {
+    DoAddBand(colour, minValue, maxValue, true, roundValue);
+  }
+
+  /** Output this element to a stream.
+   */
+  std::ostream &Output(std::ostream &ostream) const;
+};
+inline std::ostream &operator<<(std::ostream &out, const dash_gauge_t& gauge)
+{
+  return gauge.Output(out);
+}
 
 
 /**

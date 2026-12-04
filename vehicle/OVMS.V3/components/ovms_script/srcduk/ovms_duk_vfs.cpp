@@ -47,7 +47,8 @@ static const char *TAG = "ovms-duk-vfs";
 #include "console_async.h"
 #include "buffered_shell.h"
 #include "ovms_netmanager.h"
-#include "ovms_tls.h"
+#include "ovms_boot.h"
+#include "ovms_peripherals.h"
 
 ////////////////////////////////////////////////////////////////////////////////
 // DuktapeVFSLoad: load a file asynchronously
@@ -79,7 +80,7 @@ class DuktapeVFSLoad : public DuktapeObject
     static duk_ret_t Create(duk_context *ctx);
 
   public:
-    duk_ret_t CallMethod(duk_context *ctx, const char* method, void* data=NULL);
+    duk_ret_t CallMethod(duk_context *ctx, const char* method, DuktapeCallbackParameter* params=NULL) override;
 
   protected:
     static void LoadTask(void *param);
@@ -128,11 +129,22 @@ DuktapeVFSLoad::DuktapeVFSLoad(duk_context *ctx, int obj_idx)
     return;
     }
 
+#ifdef CONFIG_OVMS_COMP_SDCARD
+  // verify volume:
+  if (startsWith(m_path, "/sd/") && (!MyPeripherals->m_sdcard || !MyPeripherals->m_sdcard->isavailable()))
+    {
+    m_error = "volume not mounted";
+    CallMethod(ctx, "fail");
+    return;
+    }
+ #endif // CONFIG_OVMS_COMP_SDCARD
+
   // start loader:
   Ref();
   Register(ctx);
+  TaskHandle_t task = NULL;
   if (xTaskCreatePinnedToCore(LoadTask, "DuktapeVFSLoad", 5*512, this,
-      CONFIG_OVMS_SC_JAVASCRIPT_DUKTAPE_PRIORITY-1, NULL, CORE(1)) != pdPASS)
+      CONFIG_OVMS_SC_JAVASCRIPT_DUKTAPE_PRIORITY-1, &task, CORE(1)) != pdPASS)
     {
     Deregister(ctx);
     Unref();
@@ -140,14 +152,20 @@ DuktapeVFSLoad::DuktapeVFSLoad(duk_context *ctx, int obj_idx)
     CallMethod(ctx, "fail");
     return;
     }
+  AddTaskToMap(task);
   //ESP_LOGD(TAG, "DuktapeVFSLoad('%s'): started", m_path.c_str());
   }
 
 void DuktapeVFSLoad::LoadTask(void *param)
   {
-  DuktapeVFSLoad *me = (DuktapeVFSLoad*)param;
-  me->Load();
-  me->Unref();
+  // encapsulate local variables, as vTaskDelete() won't return:
+    {
+    DuktapeVFSLoad *me = (DuktapeVFSLoad*)param;
+    me->Load();
+    me->Unref();
+    }
+  uint32_t minstackfree = uxTaskGetStackHighWaterMark(NULL);
+  ESP_LOGD(TAG, "DuktapeVFSLoad done, min stack free=%u bytes", minstackfree);
   vTaskDelete(NULL);
   }
 
@@ -204,11 +222,11 @@ void DuktapeVFSLoad::Load()
     }
   }
 
-duk_ret_t DuktapeVFSLoad::CallMethod(duk_context *ctx, const char* method, void* data /*=NULL*/)
+duk_ret_t DuktapeVFSLoad::CallMethod(duk_context *ctx, const char* method, DuktapeCallbackParameter* params /*=NULL*/)
   {
   if (!ctx)
     {
-    RequestCallback(method, data);
+    RequestCallback(method, params);
     return 0;
     }
   OvmsRecMutexLock lock(&m_mutex);
@@ -325,7 +343,7 @@ class DuktapeVFSSave : public DuktapeObject
     static duk_ret_t Create(duk_context *ctx);
 
   public:
-    duk_ret_t CallMethod(duk_context *ctx, const char* method, void* data=NULL);
+    duk_ret_t CallMethod(duk_context *ctx, const char* method, DuktapeCallbackParameter* params = nullptr);
 
   protected:
     static void SaveTask(void *param);
@@ -350,6 +368,14 @@ duk_ret_t DuktapeVFSSave::Create(duk_context *ctx)
 DuktapeVFSSave::DuktapeVFSSave(duk_context *ctx, int obj_idx)
   : DuktapeObject(ctx, obj_idx)
   {
+  // inhibit file I/O when system is about to reboot:
+  if (MyBoot.IsShuttingDown())
+    {
+    m_error = "shutting down";
+    CallMethod(ctx, "fail");
+    return;
+    }
+
   // get args:
   duk_require_stack(ctx, 5);
   if (duk_get_prop_string(ctx, 0, "path"))
@@ -396,11 +422,22 @@ DuktapeVFSSave::DuktapeVFSSave(duk_context *ctx, int obj_idx)
     return;
     }
 
+#ifdef CONFIG_OVMS_COMP_SDCARD
+  // verify volume:
+  if (startsWith(m_path, "/sd/") && (!MyPeripherals->m_sdcard || !MyPeripherals->m_sdcard->isavailable()))
+    {
+    m_error = "volume not mounted";
+    CallMethod(ctx, "fail");
+    return;
+    }
+ #endif // CONFIG_OVMS_COMP_SDCARD
+
   // start saver:
   Ref();
   Register(ctx);
-  if (xTaskCreatePinnedToCore(SaveTask, "DuktapeVFSSave", 5*512, this,
-      CONFIG_OVMS_SC_JAVASCRIPT_DUKTAPE_PRIORITY-1, NULL, CORE(1)) != pdPASS)
+  TaskHandle_t task = NULL;
+  if (xTaskCreatePinnedToCore(SaveTask, "DuktapeVFSSave", 6*512, this,
+      CONFIG_OVMS_SC_JAVASCRIPT_DUKTAPE_PRIORITY-1, &task, CORE(1)) != pdPASS)
     {
     Deregister(ctx);
     Unref();
@@ -408,14 +445,36 @@ DuktapeVFSSave::DuktapeVFSSave(duk_context *ctx, int obj_idx)
     CallMethod(ctx, "fail");
     return;
     }
+  AddTaskToMap(task);
   //ESP_LOGD(TAG, "DuktapeVFSSave('%s'): started", m_path.c_str());
   }
 
 void DuktapeVFSSave::SaveTask(void *param)
   {
-  DuktapeVFSSave *me = (DuktapeVFSSave*)param;
-  me->Save();
-  me->Unref();
+  // encapsulate local variables, as vTaskDelete() won't return:
+    {
+    DuktapeVFSSave *me = (DuktapeVFSSave*)param;
+
+    // listen for system shutdown:
+    std::string tag;
+    bool shuttingdown = false;
+    tag = idtag("DuktapeVFSSave", me);
+    MyEvents.RegisterEvent(tag, "system.shuttingdown",
+    [&](std::string event, void* data)
+      {
+      MyBoot.ShutdownPending(tag.c_str());
+      shuttingdown = true;
+      });
+
+    me->Save();
+    me->Unref();
+
+    MyEvents.DeregisterEvent(tag);
+    if (shuttingdown) MyBoot.ShutdownReady(tag.c_str());
+    }
+
+  uint32_t minstackfree = uxTaskGetStackHighWaterMark(NULL);
+  ESP_LOGD(TAG, "DuktapeVFSSave done, min stack free=%u bytes", minstackfree);
   vTaskDelete(NULL);
   }
 
@@ -465,11 +524,11 @@ void DuktapeVFSSave::Save()
     }
   }
 
-duk_ret_t DuktapeVFSSave::CallMethod(duk_context *ctx, const char* method, void* data /*=NULL*/)
+duk_ret_t DuktapeVFSSave::CallMethod(duk_context *ctx, const char* method, DuktapeCallbackParameter* params /*=NULL*/)
   {
   if (!ctx)
     {
-    RequestCallback(method, data);
+    RequestCallback(method, params);
     return 0;
     }
   OvmsRecMutexLock lock(&m_mutex);

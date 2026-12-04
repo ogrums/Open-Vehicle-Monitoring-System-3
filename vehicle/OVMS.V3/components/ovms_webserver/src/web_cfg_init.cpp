@@ -29,19 +29,11 @@
 #include "ovms_log.h"
 static const char *TAG = "webserver";
 
-#include <string.h>
-#include <stdio.h>
-#include <string>
 #include <sstream>
-#include <dirent.h>
 #include "ovms_webserver.h"
-#include "ovms_config.h"
-#include "ovms_metrics.h"
-#include "metrics_standard.h"
-#include "vehicle.h"
 #include "ovms_boot.h"
-#include "ovms_housekeeping.h"
 #include "ovms_peripherals.h"
+#include "metrics_standard.h"
 
 #ifdef CONFIG_OVMS_COMP_OTA
 #include "ovms_ota.h"
@@ -54,6 +46,7 @@ static const char *TAG = "webserver";
 #define _attr(text) (c.encode_html(text).c_str())
 #define _html(text) (c.encode_html(text).c_str())
 
+#ifdef WEBSRV_HAVE_SETUPWIZARD
 
 /**
  * HandleCfgInit: /cfg/init: setup wizard dispatcher
@@ -198,6 +191,7 @@ void OvmsWebServer::CfgInitTicker()
   else if (step == "restore") {
     // revert to factory default AP & password:
     ESP_LOGE(TAG, "CfgInitTicker: restoring default access, AP 'OVMS'/'OVMSinit'");
+    auto lock = MyConfig.Lock();
     MyConfig.DeleteInstance("password", "module");
     MyConfig.DeleteInstance("auto", "wifi.mode");
     MyConfig.DeleteInstance("auto", "wifi.ssid.ap");
@@ -223,6 +217,7 @@ void OvmsWebServer::CfgInitTicker()
     std::string cl_pass = MyConfig.GetParamValue("wifi.ssid", cl_ssid);
     if (cl_ssid.empty() || cl_pass.empty()) {
       ESP_LOGE(TAG, "CfgInitTicker: step 2: wifi client config invalid");
+      auto lock = MyConfig.Lock();
       MyConfig.DeleteInstance("auto", "wifi.mode");
       MyConfig.DeleteInstance("auto", "wifi.ssid.client");
       MyConfig.DeleteInstance("network", "dns");
@@ -239,6 +234,7 @@ void OvmsWebServer::CfgInitTicker()
     std::string ssid = MyConfig.GetParamValue("auto", "wifi.ssid.client");
     if (!MyNetManager.m_connected_wifi || MyPeripherals->m_esp32wifi->GetSSID() != ssid) {
       ESP_LOGI(TAG, "CfgInitTicker: step 2: wifi connection to '%s' failed, reverting to AP mode", ssid.c_str());
+      auto lock = MyConfig.Lock();
       MyConfig.DeleteInstance("auto", "wifi.mode");
       MyConfig.DeleteInstance("auto", "wifi.ssid.client");
       MyConfig.DeleteInstance("network", "dns");
@@ -266,7 +262,7 @@ void OvmsWebServer::CfgInitTicker()
   else if (step == "4.test.start") {
     std::string vehicletype = MyConfig.GetParamValue("auto", "vehicle.type");
     std::string server = MyConfig.GetParamValue("server.v2", "server");
-    if (StdMetrics.ms_v_type->AsString() != vehicletype) {
+    if (vehicletype != MyVehicleFactory.ActiveVehicleType()) {
       // stage 1: configure vehicle type:
       ESP_LOGI(TAG, "CfgInitTicker: step 4: setting vehicle type '%s'", vehicletype.c_str());
       MyVehicleFactory.SetVehicle(vehicletype.c_str());
@@ -295,19 +291,19 @@ void OvmsWebServer::CfgInitTicker()
 #endif
   }
 
-#ifdef CONFIG_OVMS_COMP_MODEM
+#ifdef CONFIG_OVMS_COMP_CELLULAR
   else if (step == "5.test.start") {
-    if (!MyPeripherals || !MyPeripherals->m_modem) {
-      ESP_LOGE(TAG, "CfgInitTicker: step 5: modem not available");
+    if (!MyPeripherals || !MyPeripherals->m_cellular_modem) {
+      ESP_LOGE(TAG, "CfgInitTicker: step 5: cellular modem not available");
       CfgInitSetStep("done");
     }
-    if (MyPeripherals->m_modem->GetPowerMode() != On) {
-      ESP_LOGI(TAG, "CfgInitTicker: step 5: modem power on");
-      MyPeripherals->m_modem->SetPowerMode(On);
+    if (MyPeripherals->m_cellular_modem->GetPowerMode() != On) {
+      ESP_LOGI(TAG, "CfgInitTicker: step 5: cellular modem power on");
+      MyPeripherals->m_cellular_modem->SetPowerMode(On);
     }
     else {
-      ESP_LOGI(TAG, "CfgInitTicker: step 5: modem enter state NetStart");
-      MyPeripherals->m_modem->SendSetState1(modem::NetStart);
+      ESP_LOGI(TAG, "CfgInitTicker: step 5: cellular modem enter state NetStart");
+      MyPeripherals->m_cellular_modem->SendSetState1(modem::NetStart);
 
     }
   }
@@ -324,6 +320,7 @@ void OvmsWebServer::CfgInitTicker()
  */
 std::string OvmsWebServer::CfgInit1(PageEntry_t& p, PageContext_t& c, std::string step)
 {
+  auto lock = MyConfig.Lock();
   std::string error;
   std::string moduleid, newpass1, newpass2;
 
@@ -420,7 +417,7 @@ std::string OvmsWebServer::CfgInit1(PageEntry_t& p, PageContext_t& c, std::strin
       "<li>Connect module to internet (via Wifi)</li>"
       "<li>Update to latest firmware version</li>"
       "<li>Configure vehicle type and server</li>"
-      "<li>Configure modem (if equipped)</li>"
+      "<li>Configure cellular modem (if equipped)</li>"
     "</ol>");
 
   // create some random passwords:
@@ -482,6 +479,7 @@ std::string OvmsWebServer::CfgInit1(PageEntry_t& p, PageContext_t& c, std::strin
  */
 std::string OvmsWebServer::CfgInit2(PageEntry_t& p, PageContext_t& c, std::string step)
 {
+  auto lock = MyConfig.Lock();
   std::string error;
   std::string ssid, pass, dns;
 
@@ -569,7 +567,7 @@ std::string OvmsWebServer::CfgInit2(PageEntry_t& p, PageContext_t& c, std::strin
       "<li><strong>Connect module to internet (via Wifi)</strong></li>"
       "<li>Update to latest firmware version</li>"
       "<li>Configure vehicle type and server</li>"
-      "<li>Configure modem (if equipped)</li>"
+      "<li>Configure cellular modem (if equipped)</li>"
     "</ol>");
 
   // generate form:
@@ -719,6 +717,7 @@ std::string OvmsWebServer::CfgInit2(PageEntry_t& p, PageContext_t& c, std::strin
 std::string OvmsWebServer::CfgInit3(PageEntry_t& p, PageContext_t& c, std::string step)
 {
 #ifdef CONFIG_OVMS_COMP_OTA
+  auto lock = MyConfig.Lock();
   std::string error;
   std::string action;
   std::string server;
@@ -747,7 +746,7 @@ std::string OvmsWebServer::CfgInit3(PageEntry_t& p, PageContext_t& c, std::strin
   if (server.empty())
     server = MyConfig.GetParamValue("ota", "server");
   if (server.empty())
-    server = "api.openvehicles.com/firmware/ota";
+    server = "https://api.openvehicles.com/firmware/ota";
 
   MyOTA.GetStatus(info, true);
 
@@ -834,7 +833,7 @@ std::string OvmsWebServer::CfgInit3(PageEntry_t& p, PageContext_t& c, std::strin
       "<li>Connect module to internet (via Wifi) <span class=\"checkmark\">✔</span></li>"
       "<li><strong>Update to latest firmware version</strong></li>"
       "<li>Configure vehicle type and server</li>"
-      "<li>Configure modem (if equipped)</li>"
+      "<li>Configure cellular modem (if equipped)</li>"
     "</ol>");
 
   // form:
@@ -842,9 +841,9 @@ std::string OvmsWebServer::CfgInit3(PageEntry_t& p, PageContext_t& c, std::strin
   c.form_start(p.uri);
   c.input_radio_start("Update server", "server");
   c.input_radio_option("server", "Asia-Pacific (openvehicles.com)",
-    "api.openvehicles.com/firmware/ota" , server == "api.openvehicles.com/firmware/ota");
+    "https://api.openvehicles.com/firmware/ota" , server == "https://api.openvehicles.com/firmware/ota");
   c.input_radio_option("server", "Europe (dexters-web.de)",
-    "ovms.dexters-web.de/firmware/ota", server == "ovms.dexters-web.de/firmware/ota");
+    "https://ovms.dexters-web.de/firmware/ota", server == "https://ovms.dexters-web.de/firmware/ota");
   c.input_radio_end();
   c.print(
     "<div class=\"form-group\">"
@@ -880,8 +879,9 @@ std::string OvmsWebServer::CfgInit3(PageEntry_t& p, PageContext_t& c, std::strin
  */
 std::string OvmsWebServer::CfgInit4(PageEntry_t& p, PageContext_t& c, std::string step)
 {
+  auto lock = MyConfig.Lock();
   std::string error, info;
-  std::string vehicletype, units_distance;
+  std::string vehicletype, units_distance, units_temp, units_pressure;
   std::string server, vehicleid, password;
 
   if (c.method == "POST") {
@@ -901,6 +901,8 @@ std::string OvmsWebServer::CfgInit4(PageEntry_t& p, PageContext_t& c, std::strin
       // process form input:
       vehicletype = c.getvar("vehicletype");
       units_distance = c.getvar("units_distance");
+      units_temp = c.getvar("units_temp");
+      units_pressure = c.getvar("units_pressure");
       server = c.getvar("server");
       vehicleid = c.getvar("vehicleid");
       password = c.getvar("password");
@@ -913,7 +915,22 @@ std::string OvmsWebServer::CfgInit4(PageEntry_t& p, PageContext_t& c, std::strin
         error += "<li data-input=\"vehicleid\">Vehicle ID may only contain ASCII letters, digits and '-'</li>";
 
       // configure vehicle:
-      MyConfig.SetParamValue("vehicle", "units.distance", units_distance);
+      OvmsMetricSetUserConfig(GrpDistance, units_distance);
+      if (units_distance == "miles") {
+        OvmsMetricSetUserConfig(GrpDistanceShort, "feet");
+        OvmsMetricSetUserConfig(GrpSpeed, "miph");
+        OvmsMetricSetUserConfig(GrpAccel, "miphps");
+        OvmsMetricSetUserConfig(GrpAccelShort, "ftpss");
+        OvmsMetricSetUserConfig(GrpConsumption, "mipkwh");
+      } else {
+        // Set to their defaults.
+        OvmsMetricSetUserConfig(GrpDistanceShort, "");
+        OvmsMetricSetUserConfig(GrpSpeed, "");
+        OvmsMetricSetUserConfig(GrpAccel, "");
+        OvmsMetricSetUserConfig(GrpAccelShort, "");
+        OvmsMetricSetUserConfig(GrpConsumption, "");
+      }
+
       MyConfig.SetParamValue("auto", "vehicle.type", vehicletype);
 
       // configure server:
@@ -941,7 +958,10 @@ std::string OvmsWebServer::CfgInit4(PageEntry_t& p, PageContext_t& c, std::strin
     // read configuration:
     vehicleid = MyConfig.GetParamValue("vehicle", "id");
     vehicletype = MyConfig.GetParamValue("auto", "vehicle.type");
-    units_distance = MyConfig.GetParamValue("vehicle", "units.distance", "K");
+    units_distance = OvmsMetricGetUserConfig(GrpDistance);
+    units_temp = OvmsMetricGetUserConfig(GrpTemp);
+    units_pressure = OvmsMetricGetUserConfig(GrpPressure);
+
     server = MyConfig.GetParamValue("server.v2", "server");
     password = MyConfig.GetParamValue("password","server.v2");
 
@@ -1012,7 +1032,7 @@ std::string OvmsWebServer::CfgInit4(PageEntry_t& p, PageContext_t& c, std::strin
       "<li>Connect module to internet (via Wifi) <span class=\"checkmark\">✔</span></li>"
       "<li>Update to latest firmware version <span class=\"checkmark\">✔</span></li>"
       "<li><strong>Configure vehicle type and server</strong></li>"
-      "<li>Configure modem (if equipped)</li>"
+      "<li>Configure cellular modem (if equipped)</li>"
     "</ol>");
 
   // form:
@@ -1021,13 +1041,30 @@ std::string OvmsWebServer::CfgInit4(PageEntry_t& p, PageContext_t& c, std::strin
 
   c.input_select_start("Vehicle type", "vehicletype");
   c.input_select_option("&mdash;", "", vehicletype.empty());
+  // sort vehicle options by name:
+  std::map<const char*, const char*, CmpStrCaseOp> vsort;
   for (OvmsVehicleFactory::map_vehicle_t::iterator k=MyVehicleFactory.m_vmap.begin(); k!=MyVehicleFactory.m_vmap.end(); ++k)
-    c.input_select_option(k->second.name, k->first, (vehicletype == k->first));
+    vsort[k->second.name] = k->first;
+  for (auto &entry : vsort)
+    c.input_select_option(entry.first, entry.second, (vehicletype == entry.second));
   c.input_select_end();
 
-  c.input_radiobtn_start("Distance units", "units_distance");
-  c.input_radiobtn_option("units_distance", "Kilometers", "K", units_distance == "K");
-  c.input_radiobtn_option("units_distance", "Miles", "M", units_distance == "M");
+  bool is_metric = units_distance != "miles";
+  c.input_radiobtn_start("Distance related units", "units_distance");
+  c.input_radiobtn_option("units_distance", "Metric (km & metres)", "", is_metric);
+  c.input_radiobtn_option("units_distance", "Imperial (miles & feet)", "miles", !is_metric);
+  c.input_radiobtn_end();
+
+  is_metric = units_temp != "fahrenheit";
+  c.input_radiobtn_start("Temperature units", "units_temp");
+  c.input_radiobtn_option("units_temp", "Metric (°C)", "", is_metric);
+  c.input_radiobtn_option("units_temp", "Imperial (°F)", "fahrenheit", !is_metric);
+  c.input_radiobtn_end();
+
+  is_metric = units_pressure != "psi";
+  c.input_radiobtn_start("Pressure units", "units_pressure");
+  c.input_radiobtn_option("units_pressure", "Metric (kPa)", "", is_metric);
+  c.input_radiobtn_option("units_pressure", "Imperial (PSI)", "psi", !is_metric);
   c.input_radiobtn_end();
 
   c.input_radio_start("OVMS data server", "server");
@@ -1073,6 +1110,7 @@ std::string OvmsWebServer::CfgInit4(PageEntry_t& p, PageContext_t& c, std::strin
  */
 std::string OvmsWebServer::CfgInit5(PageEntry_t& p, PageContext_t& c, std::string step)
 {
+  auto lock = MyConfig.Lock();
   std::string error, info;
   bool modem = false, gps = false;
   std::string apn, apn_user, apn_pass;
@@ -1110,7 +1148,7 @@ std::string OvmsWebServer::CfgInit5(PageEntry_t& p, PageContext_t& c, std::strin
         step = CfgInitSetStep("5.test.start", 3);
       }
       else {
-        ESP_LOGI(TAG, "CfgInit5: modem disabled");
+        ESP_LOGI(TAG, "CfgInit5: cellular modem disabled");
         MyConfig.SetParamValueBool("auto", "modem", false);
         return CfgInitSetStep("done");
       }
@@ -1138,18 +1176,18 @@ std::string OvmsWebServer::CfgInit5(PageEntry_t& p, PageContext_t& c, std::strin
         "<div class=\"modal-dialog modal-lg\">"
           "<div class=\"modal-content\">"
             "<div class=\"modal-header\">"
-              "<h4 class=\"modal-title\">Testing Modem APN</h4>"
+              "<h4 class=\"modal-title\">Testing cellular modem APN</h4>"
             "</div>"
             "<div class=\"modal-body\">"
               "<div class=\"alert alert-info\">"
                 "<p class=\"lead\">What happens now?</p>"
-                "<p>The modem now tries to register with the mobile network.</p>"
+                "<p>The cellular modem now tries to register with the mobile network.</p>"
                 "<p>This may take up to a few minutes depending on your mobile provider and the"
                 " SIM activation status. The progress is shown below.</p>"
-                "<p>The modem is connected when <strong>State: NetMode</strong> and <strong>PPP connected</strong>"
+                "<p>The cellular modem is connected when <strong>State: NetMode</strong> and <strong>PPP connected</strong>"
                 " have been established.</p>"
               "</div>"
-              "<pre class=\"monitor\" data-updcmd=\"modem status\" data-events=\"system.modem\" data-updcnt=\"-1\" data-updint=\"5\"></pre>"
+              "<pre class=\"monitor\" data-updcmd=\"cellular status\" data-events=\"system.modem\" data-updcnt=\"-1\" data-updint=\"5\"></pre>"
             "</div>"
             "<div class=\"modal-footer\">"
               "<button type=\"button\" class=\"btn btn-default\" name=\"action\" value=\"keep\">Keep &amp; proceed</button>"
@@ -1179,11 +1217,11 @@ std::string OvmsWebServer::CfgInit5(PageEntry_t& p, PageContext_t& c, std::strin
       "<li>Connect module to internet (via Wifi) <span class=\"checkmark\">✔</span></li>"
       "<li>Update to latest firmware version <span class=\"checkmark\">✔</span></li>"
       "<li>Configure vehicle type and server <span class=\"checkmark\">✔</span></li>"
-      "<li><strong>Configure modem (if equipped)</strong></li>"
+      "<li><strong>Configure cellular modem (if equipped)</strong></li>"
     "</ol>");
 
   // form:
-  c.panel_start("primary", "Step 5/5: Modem");
+  c.panel_start("primary", "Step 5/5: Cellular Modem");
   c.form_start(p.uri);
 
   std::string iccid = StdMetrics.ms_m_net_mdm_iccid->AsString();
@@ -1192,9 +1230,9 @@ std::string OvmsWebServer::CfgInit5(PageEntry_t& p, PageContext_t& c, std::strin
   } else {
     info =
       "<div class=\"receiver\">"
-        "<code class=\"autoselect\" data-metric=\"m.net.mdm.iccid\">(power modem on to read)</code>"
+        "<code class=\"autoselect\" data-metric=\"m.net.mdm.iccid\">(power cellular modem on to read)</code>"
         "&nbsp;"
-        "<button class=\"btn btn-default\" data-cmd=\"power modem on\" data-target=\"#pso\">Power modem on</button>"
+        "<button class=\"btn btn-default\" data-cmd=\"power cellular on\" data-target=\"#pso\">Power cellular modem on</button>"
         "&nbsp;"
         "<samp id=\"pso\" class=\"samp-inline\"></samp>"
       "</div>"
@@ -1209,14 +1247,14 @@ std::string OvmsWebServer::CfgInit5(PageEntry_t& p, PageContext_t& c, std::strin
   }
   c.input_info("SIM ICCID", info.c_str());
 
-  c.input_checkbox("Enable modem", "modem", modem);
+  c.input_checkbox("Enable cellular modem", "modem", modem);
   c.input_text("APN", "apn", apn.c_str(), NULL,
     "<p>For Hologram, use APN <code>hologram</code> with empty username &amp; password</p>");
   c.input_text("APN username", "apn_user", apn_user.c_str());
   c.input_text("APN password", "apn_pass", apn_pass.c_str());
 
   c.input_checkbox("Enable GPS", "gps", gps,
-    "<p>This enables the modem GPS receiver. Use this if your car does not provide GPS.</p>");
+    "<p>This enables the cellular modem GPS receiver. Use this if your car does not provide GPS.</p>");
 
   c.print(
     "<div class=\"form-group\">"
@@ -1231,10 +1269,12 @@ std::string OvmsWebServer::CfgInit5(PageEntry_t& p, PageContext_t& c, std::strin
 
   c.alert("info",
     "<p class=\"lead\">What will happen next?</p>"
-    "<p>The modem will try to register with the mobile network using the APN data you enter.</p>"
+    "<p>The cellular modem will try to register with the mobile network using the APN data you enter.</p>"
     "<p>This may take up to a few minutes depending on your mobile provider and the SIM activation"
     " status &mdash; if you haven't activated your SIM yet, do so before starting the test.</p>"
     "<p>The progress is shown live and can be cancelled any time.</p>");
 
   return "";
 }
+
+#endif // WEBSRV_HAVE_SETUPWIZARD

@@ -35,6 +35,7 @@ static const char *TAG = "websocket";
 
 #include <string.h>
 #include <stdio.h>
+#include <sstream>
 #include "ovms_webserver.h"
 #include "ovms_config.h"
 #include "ovms_metrics.h"
@@ -57,7 +58,7 @@ static const char *TAG = "websocket";
  * successive sends, the UpdateTicker sends collected intermediate updates.
  */
 
-WebSocketHandler::WebSocketHandler(mg_connection* nc, size_t slot, size_t modifier, size_t reader)
+WebSocketHandler::WebSocketHandler(mg_connection* nc, size_t slot, size_t modifier, size_t reader, size_t txqueuesize)
   : MgHandler(nc)
 {
   ESP_LOGV(TAG, "WebSocketHandler[%p] init: handler=%p modifier=%d", nc, this, modifier);
@@ -65,13 +66,16 @@ WebSocketHandler::WebSocketHandler(mg_connection* nc, size_t slot, size_t modifi
   m_slot = slot;
   m_modifier = modifier;
   m_reader = reader;
-  m_jobqueue = xQueueCreate(50, sizeof(WebSocketTxJob));
-  m_jobqueue_overflow_status = 0;
-  m_jobqueue_overflow_logged = 0;
+  m_jobqueue = xQueueCreate(txqueuesize, sizeof(WebSocketTxJob));
   m_jobqueue_overflow_dropcnt = 0;
-  m_jobqueue_overflow_dropcntref = 0;
+  m_jobqueue_overflow_logged = 0;
   m_job.type = WSTX_None;
-  m_sent = m_ack = 0;
+  m_sent = m_ack = m_last = 0;
+  m_units_subscribed = false;
+  m_units_prefs_subscribed = false;
+
+  MyMetrics.InitialiseSlot(m_slot);
+  MyUnitConfig.InitialiseSlot(m_slot);
   
   // Register as logging console:
   SetMonitoring(true);
@@ -81,16 +85,21 @@ WebSocketHandler::WebSocketHandler(mg_connection* nc, size_t slot, size_t modifi
 WebSocketHandler::~WebSocketHandler()
 {
   MyCommandApp.DeregisterConsole(this);
+
   if (m_jobqueue) {
     while (xQueueReceive(m_jobqueue, &m_job, 0) == pdTRUE)
       ClearTxJob(m_job);
     vQueueDelete(m_jobqueue);
   }
+
+  // log final status infos:
+  LogStatus();
 }
 
 
 void WebSocketHandler::ProcessTxJob()
 {
+  // Mongoose event handler context, MongooseLock not needed
   ESP_EARLY_LOGV(TAG, "WebSocketHandler[%p]: ProcessTxJob type=%d, sent=%d ack=%d", m_nc, m_job.type, m_sent, m_ack);
   
   // process job, send next chunk:
@@ -116,39 +125,42 @@ void WebSocketHandler::ProcessTxJob()
     case WSTX_MetricsAll:
     case WSTX_MetricsUpdate:
     {
-      // Note: this loops over the metrics by index, keeping the checked count
-      //  in m_sent. It will not detect new metrics added between polls if they are
-      //  inserted before m_sent, so new metrics may not be sent until first changed.
+      // Note: this loops over the metrics by index, keeping the last checked position
+      //  in m_last. It will not detect new metrics added between polls if they are
+      //  inserted before m_last, so new metrics may not be sent until first changed.
       //  The Metrics set normally is static, so this should be no problem.
       
       // find start:
       int i;
       OvmsMetric* m;
-      for (i=0, m=MyMetrics.m_first; i < m_sent && m != NULL; m=m->m_next, i++);
+      for (i=0, m=MyMetrics.m_first; i < m_last && m != NULL; m=m->m_next, i++);
       
       // build msg:
-      std::string msg;
-      msg.reserve(2*XFER_CHUNK_SIZE+128);
-      msg = "{\"metrics\":{";
-      for (i=0; m && msg.size() < XFER_CHUNK_SIZE; m=m->m_next) {
-        if (m->IsModifiedAndClear(m_modifier) || m_job.type == WSTX_MetricsAll) {
-          if (i) msg += ',';
-          msg += '\"';
-          msg += m->m_name;
-          msg += "\":";
-          msg += m->AsJSON();
-          i++;
+      if (m) {
+        std::string msg;
+        msg.reserve(2*XFER_CHUNK_SIZE+128);
+        msg = "{\"metrics\":{";
+        for (i=0; m && msg.size() < XFER_CHUNK_SIZE; m=m->m_next) {
+          ++m_last;
+          if (m->IsModifiedAndClear(m_modifier) || m_job.type == WSTX_MetricsAll) {
+            if (i) msg += ',';
+            msg += '\"';
+            msg += m->m_name;
+            msg += "\":";
+            msg += m->AsJSON();
+            i++;
+          }
+        }
+
+        // send msg:
+        if (i) {
+          msg += "}}";
+          ESP_EARLY_LOGV(TAG, "WebSocket msg: %s", msg.c_str());
+          mg_send_websocket_frame(m_nc, WEBSOCKET_OP_TEXT, msg.data(), msg.size());
+          m_sent += i;
         }
       }
-      
-      // send msg:
-      if (i) {
-        msg += "}}";
-        ESP_EARLY_LOGV(TAG, "WebSocket msg: %s", msg.c_str());
-        mg_send_websocket_frame(m_nc, WEBSOCKET_OP_TEXT, msg.data(), msg.size());
-        m_sent += i;
-      }
-      
+
       // done?
       if (!m && m_ack == m_sent) {
         if (m_sent)
@@ -158,7 +170,135 @@ void WebSocketHandler::ProcessTxJob()
       
       break;
     }
-    
+
+    case WSTX_UnitMetricUpdate:
+    {
+      // Note: this loops over the metrics by index, keeping the last checked position
+      //  in m_last. It will not detect new metrics added between polls if they are
+      //  inserted before m_last, so new metrics may not be sent until first changed.
+      //  The Metrics set normally is static, so this should be no problem.
+
+      ESP_EARLY_LOGD(TAG, "WebSocketHandler[%p/%d]: ProcessTxJob MetricsUnitUpdate, last=%d sent=%d ack=%d", m_nc, m_modifier, m_last, m_sent, m_ack);
+      // find start:
+      int i;
+      OvmsMetric* m;
+      for (i=0, m=MyMetrics.m_first; i < m_last && m != NULL; m=m->m_next, i++);
+      ESP_EARLY_LOGD(TAG, "WebSocketHandler[%p/%d]: ProcessTxJob MetricsUnitUpdate, i=%d", m_nc, m_modifier, i);
+      if (m) { // Bypass this if we are on the 'just sent' leg.
+        // build msg:
+        std::string msg;
+        msg.reserve(2*XFER_CHUNK_SIZE+128);
+        msg = "{\"units\":{\"metrics\":{";
+
+        // Cache the user mappings for each group.
+        for (i=0; m && msg.size() < XFER_CHUNK_SIZE; m=m->m_next) {
+          ++m_last;
+          bool send = m->IsUnitSendAndClear(m_modifier);
+          if (send) {
+            if (i)
+              msg += ',';
+            metric_unit_t units = m->m_units;
+            metric_unit_t user_units = MyUnitConfig.GetUserUnit(units);
+            if (user_units ==  UnitNotFound)
+              user_units = Native;
+            std::string unitlabel = OvmsMetricUnitLabel((user_units == Native) ? units : user_units);
+
+            const char *metricname = (units == Native) ? "Other" : OvmsMetricUnitName(units);
+            if (metricname == NULL)
+              metricname = "";
+            const char *user_metricname = (user_units == Native) ? metricname : OvmsMetricUnitName(user_units);
+            if (user_metricname == NULL)
+              user_metricname = metricname;
+
+            std::string entry = string_format("\"%s\":{\"native\":\"%s\",\"code\":\"%s\",\"label\":\"%s\"}",
+               m->m_name, metricname, user_metricname, json_encode(unitlabel).c_str()
+               );
+            msg += entry;
+            i++;
+          }
+        }
+
+        // send msg:
+        if (i) {
+          msg += "}}}";
+          ESP_EARLY_LOGD(TAG, "WebSocket msg: %s", msg.c_str());
+          mg_send_websocket_frame(m_nc, WEBSOCKET_OP_TEXT, msg.data(), msg.size());
+          m_sent += i;
+        }
+      }
+
+      // done?
+      if (!m && m_ack == m_sent) {
+        if (m_sent)
+          ESP_EARLY_LOGD(TAG, "WebSocketHandler[%p/%d]: ProcessTxJob MetricsUnitsUpdate done, sent=%d metrics", m_nc, m_modifier, m_sent);
+        ClearTxJob(m_job);
+      }
+      break;
+    }
+    case WSTX_UnitPrefsUpdate:
+    {
+      // Note: this loops over the metrics by index, keeping the last checked position
+      //  in m_last. It will not detect new metrics added between polls if they are
+      //  inserted before m_last, so new metrics may not be sent until first changed.
+      //  The Metrics set normally is static, so this should be no problem.
+
+      ESP_EARLY_LOGD(TAG, "WebSocketHandler[%p/%d]: ProcessTxJob MetricsVehicleUpdate, last=%d sent=%d ack=%d", m_nc, m_modifier, m_last, m_sent, m_ack);
+      if (m_last < MyUnitConfig.config_groups.size()) {
+        // Bypass this if we are on the 'just sent' leg.
+        // build msg:
+        std::string msg;
+        msg.reserve(2*XFER_CHUNK_SIZE+128);
+        msg = "{\"units\":{\"prefs\":{";
+
+        // Cache the user mappings for each group.
+        int i = 0;
+        for (int groupindex = m_last;
+             groupindex < MyUnitConfig.config_groups.size() && msg.size() < XFER_CHUNK_SIZE;
+             ++groupindex) {
+          ++m_last;
+          metric_group_t group = MyUnitConfig.config_groups[groupindex];
+
+          bool send = MyUnitConfig.IsModifiedAndClear(group, m_modifier);
+          if (send) {
+            metric_unit_t user_units = MyUnitConfig.GetUserUnit(group);
+            std::string unitLabel;
+            if (user_units == UnitNotFound)
+              unitLabel = "null";
+            else {
+
+              unitLabel = '"';
+              unitLabel += json_encode(std::string(OvmsMetricUnitLabel(user_units)));
+              unitLabel += '"';
+            }
+            const char *groupName = OvmsMetricGroupName(group);
+            const char *unitName = (user_units == Native) ? "Native" : OvmsMetricUnitName(user_units);
+            std::string entry = string_format("%s\"%s\":{\"unit\":\"%s\",\"label\":%s}",
+               i ? "," : "",
+               groupName, unitName, unitLabel.c_str()
+               );
+            msg += entry;
+            i++;
+          }
+        }
+
+        // send msg:
+        if (i) {
+          msg += "}}}";
+          ESP_EARLY_LOGD(TAG, "WebSocket msg: %s", msg.c_str());
+          mg_send_websocket_frame(m_nc, WEBSOCKET_OP_TEXT, msg.data(), msg.size());
+          m_sent += i;
+        }
+      }
+
+      // done?
+      if (m_last >= MyUnitConfig.config_groups.size() && m_ack == m_sent) {
+        if (m_sent)
+          ESP_EARLY_LOGD(TAG, "WebSocketHandler[%p/%d]: ProcessTxJob MetricsUnitsUpdate done, sent=%d metrics", m_nc, m_modifier, m_sent);
+        ClearTxJob(m_job);
+      }
+      break;
+    }
+
     case WSTX_Notify:
     {
       if (m_sent && m_ack == m_job.notification->GetValueSize()+1) {
@@ -282,13 +422,10 @@ bool WebSocketHandler::AddTxJob(WebSocketTxJob job, bool init_tx)
 {
   if (!m_jobqueue) return false;
   if (xQueueSend(m_jobqueue, &job, 0) != pdTRUE) {
-    m_jobqueue_overflow_status |= 1;
     m_jobqueue_overflow_dropcnt++;
     return false;
   }
   else {
-    if (m_jobqueue_overflow_status & 1)
-      m_jobqueue_overflow_status++;
     if (init_tx && uxQueueMessagesWaiting(m_jobqueue) == 1)
       RequestPoll();
     return true;
@@ -300,7 +437,7 @@ bool WebSocketHandler::GetNextTxJob()
   if (!m_jobqueue) return false;
   if (xQueueReceive(m_jobqueue, &m_job, 0) == pdTRUE) {
     // init new job state:
-    m_sent = m_ack = 0;
+    m_sent = m_ack = m_last = 0;
     return true;
   } else {
     return false;
@@ -308,8 +445,20 @@ bool WebSocketHandler::GetNextTxJob()
 }
 
 
+void WebSocketHandler::LogStatus()
+{
+  // log job queue overflows:
+  if (m_jobqueue_overflow_logged != m_jobqueue_overflow_dropcnt) {
+    uint32_t dropcnt = m_jobqueue_overflow_dropcnt - m_jobqueue_overflow_logged;
+    m_jobqueue_overflow_logged = m_jobqueue_overflow_dropcnt;
+    ESP_LOGW(TAG, "WebSocketHandler[%p]: job queue overflow occurred, %" PRIu32 " drops", m_nc, dropcnt);
+  }
+}
+
+
 void WebSocketHandler::InitTx()
 {
+  // Mongoose event handler context, MongooseLock not needed
   if (m_job.type != WSTX_None)
     return;
   
@@ -323,6 +472,7 @@ void WebSocketHandler::InitTx()
 
 void WebSocketHandler::ContinueTx()
 {
+  // Mongoose event handler context, MongooseLock not needed
   m_ack = m_sent;
   
   do {
@@ -352,18 +502,6 @@ int WebSocketHandler::HandleEvent(int ev, void* p)
         m_jobqueue ? uxQueueMessagesWaiting(m_jobqueue) : -1, m_job.type, m_sent, m_ack);
       // Check for new transmission:
       InitTx();
-      // Log queue overflows & resolves:
-      if (m_jobqueue_overflow_status > m_jobqueue_overflow_logged) {
-        m_jobqueue_overflow_logged = m_jobqueue_overflow_status;
-        if (m_jobqueue_overflow_status & 1) {
-          ESP_LOGW(TAG, "WebSocketHandler[%p]: job queue overflow detected", m_nc);
-        }
-        else {
-          uint32_t dropcnt = m_jobqueue_overflow_dropcnt;
-          ESP_LOGW(TAG, "WebSocketHandler[%p]: job queue overflow resolved, %u drops", m_nc, dropcnt - m_jobqueue_overflow_dropcntref);
-          m_jobqueue_overflow_dropcntref = dropcnt;
-        }
-      }
       break;
     
     case MG_EV_SEND:
@@ -457,12 +595,12 @@ WebSocketHandler* OvmsWebServer::CreateWebSocketHandler(mg_connection* nc)
   }
   
   // create handler:
-  WebSocketHandler* handler = new WebSocketHandler(nc, i, m_client_slots[i].modifier, m_client_slots[i].reader);
+  WebSocketHandler* handler = new WebSocketHandler(nc, i, m_client_slots[i].modifier, m_client_slots[i].reader, m_client_txqueuesize);
   m_client_slots[i].handler = handler;
   
   // start ticker:
   m_client_cnt++;
-  if (xTimerIsTimerActive(m_update_ticker) == pdFALSE)
+  if (m_client_cnt == 1)
     xTimerStart(m_update_ticker, 0);
   
   ESP_LOGD(TAG, "WebSocket[%p] handler %p opened; %d clients active", nc, handler, m_client_cnt);
@@ -523,15 +661,18 @@ void OvmsWebServer::EventListener(std::string event, void* data)
 {
   // shutdown delay to finish command output transmissions:
   if (event == "system.shuttingdown") {
-    MyBoot.RestartPending("webserver");
-    m_restart_countdown = 3;
+    MyBoot.ShutdownPending("webserver");
+    m_shutdown_countdown = 3;
   }
 
   // ticker:
   else if (event == "ticker.1") {
-    CfgInitTicker();
-    if (m_restart_countdown > 0 && --m_restart_countdown == 0)
-      MyBoot.RestartReady("webserver");
+    m_tick++;
+    #ifdef WEBSRV_HAVE_SETUPWIZARD
+      CfgInitTicker();
+    #endif
+    if (m_shutdown_countdown > 0 && --m_shutdown_countdown == 0)
+      MyBoot.ShutdownReady("webserver");
   }
 
   // reload plugins on changes:
@@ -568,6 +709,15 @@ void OvmsWebServer::EventListener(std::string event, void* data)
     }
   }
   
+  // log handler status every 8 seconds:
+  if (event == "ticker.1" && (m_tick & 7) == 0) {
+    for (auto slot: m_client_slots) {
+      if (slot.handler) {
+        slot.handler->LogStatus();
+      }
+    }
+  }
+  
   xSemaphoreGive(m_client_mutex);
 }
 
@@ -578,6 +728,13 @@ void OvmsWebServer::EventListener(std::string event, void* data)
  */
 void OvmsWebServer::UpdateTicker(TimerHandle_t timer)
 {
+  // Workaround for FreeRTOS duplicate timer callback bug
+  // (see https://github.com/espressif/esp-idf/issues/8234)
+  static TickType_t last_tick = 0;
+  TickType_t tick = xTaskGetTickCount();
+  if (tick < last_tick + xTimerGetPeriod(timer) - 3) return;
+  last_tick = tick;
+
   if (xSemaphoreTake(MyWebServer.m_client_mutex, 0) != pdTRUE) {
     ESP_LOGD(TAG, "UpdateTicker: can't lock client list, ticker run skipped");
     return;
@@ -601,16 +758,30 @@ void OvmsWebServer::UpdateTicker(TimerHandle_t timer)
       break;
     }
   }
-  
-  // trigger metrics update:
+
+  // trigger metrics update if required.
+  unsigned long mask_all = MyMetrics.GetUnitSendAll();
   for (auto slot: MyWebServer.m_client_slots) {
-    if (slot.handler)
+    if (slot.handler) {
       slot.handler->AddTxJob({ WSTX_MetricsUpdate, NULL });
+      if (slot.handler->m_units_subscribed) {
+        unsigned long bit = 1ul << slot.handler->m_modifier;
+        bool addJob = (bit & mask_all) != 0;
+        if (addJob) {
+          // Trigger Units update:
+          slot.handler->AddTxJob({ WSTX_UnitMetricUpdate, NULL });
+        }
+      }
+      if (slot.handler->m_units_prefs_subscribed) {
+        // Triger unit group config update.
+        if (MyUnitConfig.HasModified(slot.handler->m_modifier))
+          slot.handler->AddTxJob({ WSTX_UnitPrefsUpdate, NULL });
+      }
+    }
   }
-  
+
   xSemaphoreGive(MyWebServer.m_client_mutex);
 }
-
 
 /**
  * Notifications:
@@ -633,16 +804,55 @@ void WebSocketHandler::Subscribe(std::string topic)
   }
   m_subscriptions.insert(topic);
   ESP_LOGD(TAG, "WebSocketHandler[%p]: subscription '%s' added", m_nc, topic.c_str());
+  SubscriptionChanged();
 }
 
 void WebSocketHandler::Unsubscribe(std::string topic)
 {
+  bool changed = false;
   for (auto it = m_subscriptions.begin(); it != m_subscriptions.end();) {
     if (mg_mqtt_match_topic_expression(mg_mk_str(topic.c_str()), mg_mk_str((*it).c_str()))) {
       ESP_LOGD(TAG, "WebSocketHandler[%p]: subscription '%s' removed", m_nc, (*it).c_str());
       it = m_subscriptions.erase(it);
+      changed = true;
     } else {
       it++;
+    }
+  }
+  if (changed)
+    SubscriptionChanged();
+}
+
+void WebSocketHandler::SubscriptionChanged()
+{
+  UnitsCheckSubscribe();
+  UnitsCheckVehicleSubscribe();
+}
+
+void WebSocketHandler::UnitsCheckSubscribe()
+{
+  bool newSubscribe = IsSubscribedTo("units/metrics");
+  if (newSubscribe != m_units_subscribed) {
+    m_units_subscribed = newSubscribe;
+    if (newSubscribe) {
+      ESP_LOGD(TAG, "WebSocketHandler[%p/%d]: Subscribed to units/metrics", m_nc, m_modifier);
+      MyMetrics.SetAllUnitSend(m_modifier);
+    } else {
+      ESP_LOGD(TAG, "WebSocketHandler[%p/%d]: Unsubscribed from units/metrics", m_nc, m_modifier);
+    }
+  }
+}
+
+void WebSocketHandler::UnitsCheckVehicleSubscribe()
+{
+  bool newSubscribe = IsSubscribedTo("units/prefs");
+  if (newSubscribe != m_units_prefs_subscribed) {
+    m_units_prefs_subscribed = newSubscribe;
+    if (newSubscribe) {
+      ESP_LOGD(TAG, "WebSocketHandler[%p/%d]: Subscribed to units/prefs", m_nc, m_modifier);
+      MyUnitConfig.InitialiseSlot(m_modifier);
+    } else {
+      ESP_LOGD(TAG, "WebSocketHandler[%p/%d]: Unsubscribed from units/prefs", m_nc, m_modifier);
     }
   }
 }

@@ -43,7 +43,9 @@
 #include "ovms_metrics.h"
 #include "ovms_command.h"
 
+#ifdef CONFIG_OVMS_COMP_WEBSERVER
 #include "ovms_webserver.h"
+#endif
 
 #include "ovms_mutex.h"
 #include "ovms_semaphore.h"
@@ -52,14 +54,37 @@
 #include "vweup_utils.h"
 
 #define DEFAULT_MODEL_YEAR 2020
+#define CC_TEMP_MIN 15
+#define CC_TEMP_MAX 30
 
 using namespace std;
+
+// VW e-Up specific MSG protocol commands:
+#define CMD_SetChargeAlerts         204 // (suffsoc, current limit, charge mode)
+
 
 typedef enum {
   ENABLE_CLIMATE_CONTROL,
   DISABLE_CLIMATE_CONTROL,
   AUTO_DISABLE_CLIMATE_CONTROL
 } RemoteCommand;
+
+// profile0 communication state (charge & AC control)
+#define PROFILE0_IDLE 0
+#define PROFILE0_INIT 1
+#define PROFILE0_WAKE 2
+#define PROFILE0_REQUEST 3
+#define PROFILE0_READ 4
+#define PROFILE0_WRITE 5
+#define PROFILE0_WRITEREAD 6
+#define PROFILE0_SWITCH 7
+
+// keys that control behavior of profile0 state machine
+#define P0_KEY_NOP 0
+#define P0_KEY_READ 1
+#define P0_KEY_SWITCH 20
+#define P0_KEY_CLIMIT 21
+#define P0_KEY_CC_TEMP 22
 
 // Value update & conversion debug logging:
 #define VALUE_LOG(...)    ESP_LOGV(__VA_ARGS__)
@@ -78,14 +103,15 @@ typedef enum {
 #define CON_OBD           2
 #define CON_BOTH          3
 
-typedef std::vector<OvmsVehicle::poll_pid_t, ExtRamAllocator<OvmsVehicle::poll_pid_t>> poll_vector_t;
-typedef std::initializer_list<const OvmsVehicle::poll_pid_t> poll_list_t;
+typedef std::vector<OvmsPoller::poll_pid_t, ExtRamAllocator<OvmsPoller::poll_pid_t>> poll_vector_t;
+typedef std::initializer_list<const OvmsPoller::poll_pid_t> poll_list_t;
 
 typedef enum {
   OBDS_Init = 0,
   OBDS_DeInit,
   OBDS_Config,
   OBDS_Run,
+  OBDS_Pause,
 } obd_state_t;
 
 typedef enum {
@@ -100,6 +126,30 @@ typedef enum {
   UP_Driving,
 } use_phase_t;
 
+
+/**
+ * VW eUp worker task job definition
+ *   (currently only used for T26 connection)
+ */
+
+enum VWeUpJobType
+{
+  VWUJ_NOP = 0,
+  VWUJ_EXIT,                      // payload: -
+  VWUJ_T26_EcuHeartBeat,          // payload: -
+  VWUJ_T26_Profile0Retry,         // payload: -
+};
+
+struct VWeUpJob
+{
+  VWeUpJobType type;
+  // no jobs requiring payload defined yet
+};
+
+
+/**
+ * VW eUp vehicle class
+ */
 class OvmsVehicleVWeUp : public OvmsVehicle
 {
   // --------------------------------------------------------------------------
@@ -112,33 +162,44 @@ public:
   static OvmsVehicleVWeUp *GetInstance(OvmsWriter *writer = NULL);
 
 public:
-  void ConfigChanged(OvmsConfigParam *param);
+  void ConfigChanged(OvmsConfigParam *param) override;
+  void MetricModified(OvmsMetric* metric);
   bool SetFeature(int key, const char *value);
   const std::string GetFeature(int key);
+  vehicle_command_t ProcessMsgCommand(std::string &result, int command, const char* args); 
+  vehicle_command_t MsgCommandCA(std::string &result, int command, const char* args);
 
 protected:
-  void Ticker1(uint32_t ticker);
+  void Ticker1(uint32_t ticker) override;
+  void Ticker10(uint32_t ticker) override;
+  void Ticker60(uint32_t ticker) override;
 
 public:
-  vehicle_command_t CommandHomelink(int button, int durationms = 1000);
-  vehicle_command_t CommandClimateControl(bool enable);
-  vehicle_command_t CommandLock(const char *pin);
-  vehicle_command_t CommandUnlock(const char *pin);
-  vehicle_command_t CommandStartCharge();
-  vehicle_command_t CommandStopCharge();
-  vehicle_command_t CommandActivateValet(const char *pin);
-  vehicle_command_t CommandDeactivateValet(const char *pin);
-  vehicle_command_t CommandWakeup();
+  vehicle_command_t CommandHomelink(int button, int durationms = 1000) override;
+  vehicle_command_t CommandClimateControl(bool enable) override;
+  vehicle_command_t CommandLock(const char *pin) override;
+  vehicle_command_t CommandUnlock(const char *pin) override;
+  vehicle_command_t CommandStartCharge() override;
+  vehicle_command_t CommandStopCharge() override;
+  vehicle_command_t CommandSetChargeCurrent(uint16_t limit) override;
+  vehicle_command_t CommandActivateValet(const char *pin) override;
+  vehicle_command_t CommandDeactivateValet(const char *pin) override;
+  vehicle_command_t CommandWakeup() override;
 
 protected:
   int GetNotifyChargeStateDelay(const char *state);
+  void NotifiedVehicleChargeState(const char* s);
+  int CalcChargeTime(float capacity, float max_pwr, int from_soc, int to_soc);
+  void UpdateChargeTimes();
 
 protected:
   void ResetTripCounters();
+  void UpdateTripOdo();
   void ResetChargeCounters();
   void SetChargeType(chg_type_t chgtype);
   void SetChargeState(bool charging);
   void SetUsePhase(use_phase_t usephase);
+  void SetSOH(float soh_new);
 
 public:
   bool IsOff() {
@@ -169,6 +230,9 @@ public:
   bool IsOBDReady() {
     return (m_obd_state == OBDS_Run);
   }
+  bool IsT26Ready() {
+    return (m_can3 != NULL);
+  }
 
   bool IsChargeModeAC() {
     return m_chg_type == CHGTYPE_AC;
@@ -188,10 +252,13 @@ public:
   bool vweup_enable_write;
   int vweup_con;                // 0: none, 1: only T26, 2: only OBD2; 3: both
   int vweup_modelyear;
-
+  uint8_t climit_max;
+  
 private:
   use_phase_t m_use_phase;
-  float m_odo_start;
+  double m_odo_trip;
+  uint32_t m_tripfrac_reftime;
+  float m_tripfrac_refspeed;
   float m_soc_norm_start;
   float m_soc_abs_start;
   float m_energy_recd_start;
@@ -202,6 +269,23 @@ private:
   float m_coulomb_charged_start;
   float m_charge_kwh_grid_start;
   double m_charge_kwh_grid;
+  int m_chargestart_ticker;
+  int m_chargestop_ticker;
+  float m_chargestate_lastsoc;
+  int m_timermode_ticker;
+  bool m_timermode_new;
+
+
+public:
+  bool StartJobTask();
+  static void JobTaskEntry(void *pvParameters);
+  void JobTask();
+  bool QueueJob(const VWeUpJob &job, int maxwait_ms=0);
+
+public:
+  QueueHandle_t     m_jobqueue = NULL;
+private:
+  TaskHandle_t      m_jobtask = NULL;
 
 
   // --------------------------------------------------------------------------
@@ -209,6 +293,7 @@ private:
   //  - implementation: vweup_web.(h,cpp)
   //
 
+#ifdef CONFIG_OVMS_COMP_WEBSERVER
 protected:
   void WebInit();
   void WebDeInit();
@@ -216,6 +301,11 @@ protected:
   static void WebCfgFeatures(PageEntry_t &p, PageContext_t &c);
   static void WebCfgClimate(PageEntry_t &p, PageContext_t &c);
   static void WebDispChgMetrics(PageEntry_t &p, PageContext_t &c);
+  static void WebDispBattHealth(PageEntry_t &p, PageContext_t &c);
+#endif
+
+public:
+  void GetDashboardConfig(DashboardConfig& cfg);
 
 
   // --------------------------------------------------------------------------
@@ -228,16 +318,27 @@ protected:
   void T26Ticker1(uint32_t ticker);
 
 protected:
-  void IncomingFrameCan3(CAN_frame_t *p_frame);
+  void IncomingFrameCan3(CAN_frame_t *p_frame) override;
 
 public:
   void SendOcuHeartbeat();
-  void CCCountdown();
-  void CCOn();
-  void CCOnP();
-  void CCOff();
-  static void ccCountdown(TimerHandle_t timer);
   static void sendOcuHeartbeat(TimerHandle_t timer);
+  void CCTempSet(int temperature);
+  static void Profile0RetryTimer(TimerHandle_t timer);
+  void Profile0RetryCallBack();
+  void WakeupT26();
+  void WakeupT26Stage2();
+  void WakeupT26Stage3();
+  void StartStopChargeT26(bool start);
+  void StartStopChargeT26Workaround(bool start);
+  void SetChargeCurrent(int limit);
+  void RequestProfile0();
+  void ReadProfile0(uint8_t *data);
+  void WriteProfile0();
+  void ActivateProfile0();
+  SemaphoreHandle_t xWakeSemaphore = 0;
+  SemaphoreHandle_t xChargeSemaphore = 0;
+  SemaphoreHandle_t xCurrentSemaphore = 0;
 
 private:
   void SendCommand(RemoteCommand);
@@ -249,14 +350,11 @@ public:
   bool vin_part1;
   bool vin_part2;
   bool vin_part3;
-  int vweup_remote_climate_ticker;
-  int vweup_cc_temp_int;
   bool ocu_awake;
   bool ocu_working;
   bool ocu_what;
   bool ocu_wait;
   bool vweup_cc_on;
-  bool vweup_cc_turning_on;
   bool signal_ok;
   bool t26_12v_boost;
   bool t26_car_on;
@@ -264,16 +362,46 @@ public:
   int t26_12v_boost_cnt;
   int t26_12v_boost_last_cnt;
   int t26_12v_wait_off;
-  int cc_count;
   int cd_count;
   int fas_counter_on;
   int fas_counter_off;
-  bool dev_mode;
 
+  bool profile0_recv;
+  uint8_t profile0_cntr[3];
+  int profile0_idx;
+  int profile0_chan;
+  int profile0_mode;
+  int profile0_charge_current;
+  int profile0_cc_temp;
+  bool profile0_cc_onbat;
+  int profile0_charge_current_old;
+  int profile0_cc_temp_old;
+  static const int profile0_len = 48;
+  uint8_t profile0[profile0_len];
+  int charge_current;
+  int profile0_state;
+  int profile0_delay;
+  int profile0_retries;
+  int profile0_key;
+  int profile0_val;
+  bool profile0_activate;
+  bool ocu_response;
+  bool fakestop;
+  bool xvu_update;
+  bool chg_autostop;
+  bool chg_workaround;
+  bool t26_init;
+  bool wakeup_success;
+  bool charge_timeout;
+  uint8_t lever;
+  uint8_t lever0_cnt;
+  bool p_problem;
+  bool chargestartstop;
+  
 private:
   RemoteCommand vweup_remote_command; // command to send, see RemoteCommandTimer()
-  TimerHandle_t m_sendOcuHeartbeat;
-  TimerHandle_t m_ccCountdown;
+  TimerHandle_t m_sendOcuHeartbeat = 0;
+  TimerHandle_t profile0_timer = 0;
 
 
   // --------------------------------------------------------------------------
@@ -286,14 +414,28 @@ protected:
   void OBDDeInit();
 
 protected:
+  bool OBDSetState(obd_state_t state);
+  static const char *GetOBDStateName(obd_state_t state) {
+    const char *statename[] = { "INIT", "DEINIT", "CONFIG", "RUN", "PAUSE" };
+    return statename[state];
+  }
   void PollSetState(uint8_t state);
-  void PollerStateTicker();
-  void IncomingPollReply(canbus *bus, uint16_t type, uint16_t pid, uint8_t *data, uint8_t length, uint16_t mlremain);
+  static const char *GetPollStateName(uint8_t state) {
+    const char *statename[4] = { "OFF", "AWAKE", "CHARGING", "ON" };
+    return statename[state];
+  }
+  void PollerStateTicker(canbus *bus) override;
+
+  void IncomingPollReply(const OvmsPoller::poll_job_t &job, uint8_t* data, uint8_t length) override;
 
 protected:
   void UpdateChargePower(float power_kw);
   void UpdateChargeCap(bool charging);
-  void UpdateChargeParams();
+
+public:
+  static void ShellPollControl(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc, const char* const* argv);
+  static void CommandReadProfile0(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc, const char* const* argv);
+  static void CommandResetProfile0(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc, const char* const* argv);
 
 protected:
   OvmsMetricFloat *MotElecSoCAbs;                 // Absolute SoC of main battery from motor electrics ECU
@@ -336,6 +478,22 @@ protected:
   OvmsMetricInt       *m_chg_timer_socmax;        // Scheduled maximum SOC
   OvmsMetricBool      *m_chg_timer_def;           // true = Scheduled charging is default
 
+  OvmsMetricFloat     *m_bat_soh_vw = 0;          // Battery SOH from ECU 8C PID 74 CB via OBD [%]
+  OvmsMetricFloat     *m_bat_soh_range = 0;       // Battery SOH based on MFD range estimation [%]
+  OvmsMetricFloat     *m_bat_soh_charge = 0;      // Battery SOH based on coulomb charge count [%]
+  OvmsMetricVector<float> *m_bat_cell_soh;        // Battery cell SOH from ECU 8C PID 74 CB via OBD [%]
+  std::vector<OvmsMetricVector<float>*> m_bat_cmod_hist; // Battery cell module SOH history from ECU 8C PID 74 CC via OBD [%]
+
+  OvmsMetricFloat     *m_bat_time_total = 0;        // Total battery age [Days]
+  OvmsMetricFloat     *m_bat_time_parked = 0;       // Total time parked [Days]
+  OvmsMetricFloat     *m_bat_time_parked_full = 0;  // Total time parked above 90% SOC [Days]
+  OvmsMetricFloat     *m_bat_time_parked_empty = 0; // Total time parked below 10% SOC [Days]
+  OvmsMetricFloat     *m_bat_time_parked_hot = 0;   // Total time parked above 30 °C [Days]
+  OvmsMetricFloat     *m_bat_time_parked_cold = 0;  // Total time parked below  0 °C [Days]
+  OvmsMetricVector<float> *m_bat_time_parked_state = 0; // Park times matrix: 6 SOC x 8 temperature ranges
+  OvmsMetricFloat     *m_bat_time_charged_ac = 0;   // Total time charged AC [Hours]
+  OvmsMetricFloat     *m_bat_time_charged_dc = 0;   // Total time charged DC [Hours]
+
   OvmsMetricFloat     *m_bat_energy_range;        // Battery energy available from MFD range estimation [kWh]
   OvmsMetricFloat     *m_bat_cap_kwh_range;       // Battery usable capacity derived from MFD range estimation [kWh]
 
@@ -360,9 +518,12 @@ protected:
   uint16_t            m_cell_last_ti;             // … temperature
 
   float               m_range_est_factor;         // For range calculation during charge
+  float               m_bat_cap_range_hist[3];    // Range capacity maximum detection for SOH calculation
 
   chg_type_t          m_chg_type;                 // CHGTYPE_None / _AC / _DC
   int                 m_cfg_dc_interval;          // Interval for DC fast charge test/log PIDs
+
+  int                 m_chg_ctp_car;              // Charge time prediction by car
 
 private:
   PollReplyHelper     PollReply;

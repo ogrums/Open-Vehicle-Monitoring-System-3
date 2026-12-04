@@ -33,25 +33,33 @@ static const char *TAG = "http";
 
 #include "ovms_http.h"
 #include "ovms_config.h"
-#include "ovms_tls.h"
+#include "metrics_standard.h"
+#include <ctype.h>
+#include <errno.h>
+#include <stdlib.h>
 
-////////////////////////////////////////////////////////////////////////////////
-// OvmsSyncHttpClient
-//
-// A synchronous HTTP client, built on top of mongoose networking
-
-OvmsSyncHttpClient::OvmsSyncHttpClient(bool buffer_body)
+OvmsHttpClient::OvmsHttpClient(long timeout_ms /*= 10000*/)
   {
-  m_buffer_body = buffer_body;
-  m_waitcompletion = NULL;
-  m_mgconn = NULL;
   m_buf = NULL;
-  m_inheaders = false;
   m_bodysize = 0;
   m_responsecode = 0;
+  m_chunked = false;
+  m_has_content_length = false;
+  m_timeout_ms = timeout_ms;
   }
 
-OvmsSyncHttpClient::~OvmsSyncHttpClient()
+OvmsHttpClient::OvmsHttpClient(std::string url, const char* method, long timeout_ms /*= 10000*/, size_t range_start /*= 0*/)
+  {
+  m_buf = NULL;
+  m_bodysize = 0;
+  m_responsecode = 0;
+  m_chunked = false;
+  m_has_content_length = false;
+  m_timeout_ms = timeout_ms;
+  Request(url, method, range_start);
+  }
+
+OvmsHttpClient::~OvmsHttpClient()
   {
   if (m_buf)
     {
@@ -60,398 +68,390 @@ OvmsSyncHttpClient::~OvmsSyncHttpClient()
     }
   }
 
-void OvmsSyncHttpClient::MongooseCallbackEntry(struct mg_connection *nc, int ev, void *ev_data)
+bool OvmsHttpClient::Request(std::string url, const char* method, size_t range_start /*= 0*/)
   {
-  OvmsSyncHttpClient* me = (OvmsSyncHttpClient*)nc->user_data;
-  if (me) me->MongooseCallback(nc, ev, ev_data);
-  }
-
-void OvmsSyncHttpClient::MongooseCallback(struct mg_connection *nc, int ev, void *ev_data)
-  {
-  if (nc != m_mgconn) return; // ignore events of previous connections
-
-  switch (ev)
+  if (m_buf != NULL || IsOpen())
     {
-    case MG_EV_CONNECT:
-      {
-      int err = *(int*) ev_data;
-      const char* errdesc = strerror(err);
-      if (err)
-        {
-        ESP_LOGE(TAG, "OvmsSyncHttpClient: MG_EV_CONNECT err=%d/%s", err, errdesc);
-        #if MG_ENABLE_SSL
-        if (err == MG_SSL_ERROR)
-          m_error = "SSL error";
-        else
-        #endif
-          m_error = (errdesc && *errdesc) ? errdesc : "unknown";
-        ConnectionFailed(nc);
-        nc->flags |= MG_F_CLOSE_IMMEDIATELY;
-        }
-      else
-        ConnectionOk(nc);
-      }
-      break;
-
-    case MG_EV_TIMER:
-      {
-      ESP_LOGE(TAG, "OvmsSyncHttpClient: MG_EV_TIMER");
-      m_error = "timeout";
-      ConnectionTimeout(nc);
-      nc->flags |= MG_F_CLOSE_IMMEDIATELY;
-      }
-      break;
-
-    case MG_EV_CLOSE:
-      {
-      if (m_responsecode == 0 && m_error.empty())
-        {
-        ESP_LOGE(TAG, "OvmsSyncHttpClient: MG_EV_CLOSE: abort");
-        m_error = "abort";
-        }
-      else
-        {
-        ESP_LOGD(TAG, "OvmsSyncHttpClient: MG_EV_CLOSE status=%d", m_responsecode);
-        }
-      // Mongoose part done:
-      ConnectionClosed(nc);
-      nc->user_data = NULL;
-      m_mgconn = NULL;
-      }
-      break;
-
-    case MG_EV_RECV:
-      mbuf_remove(&nc->recv_mbuf, ConnectionData(nc,(uint8_t*)nc->recv_mbuf.buf, nc->recv_mbuf.len));
-      break;
-
-    default:
-      break;
+    Disconnect();
     }
-  }
-
-void OvmsSyncHttpClient::ConnectionLaunch()
-  {
   m_bodysize = 0;
   m_responsecode = 0;
+  m_chunked = false;
+  m_has_content_length = false;
 
-  // Split URL into server and path components
-  if (m_url.compare(0, 8, "https://", 8) == 0)
+  // First, split URL into server and path components
+  if (url.compare(0, 7, "http://", 7) == 0)
     {
-    m_url = m_url.substr(8);
-    m_tls = true;
+    url = url.substr(7);
     }
-  else if (m_url.compare(0, 7, "http://", 7) == 0)
-    {
-    m_url = m_url.substr(7);
-    m_tls = false;
-    }
-  else
-    {
-    m_tls = false;
-    }
-
-  size_t delim = m_url.find('/');
+  else if (url.compare(0, 8, "https://", 8) == 0)
+      {
+      url = url.substr(8);
+      }
+  std::string server;
+  std::string path;
+  std::string service;
+  size_t delim = url.find('/');
   if (delim==std::string::npos)
     {
-    m_server = m_url;
-    m_path = std::string("");
+    server = url;
+    path = std::string("");
     }
   else
     {
-    m_server = m_url.substr(0,delim);
-    m_path = m_url.substr(delim);
+    server = url.substr(0,delim);
+    path = url.substr(delim);
     }
-
-  std::string address = m_server;
-  delim = m_server.find(':');
+  delim = server.find(':');
   if (delim==std::string::npos)
     {
-    address.append((m_tls)?":443":":80");
+    service = std::string("80");
     }
   else
     {
-    m_server = m_server.substr(0,delim);
+    service = server.substr(delim+1);
+    server = server.substr(0,delim);
     }
 
-  struct mg_mgr* mgr = MyNetManager.GetMongooseMgr();
-  if ( (mgr == NULL) || (!MyNetManager.MongooseRunning()) )
+  Connect(server.c_str(), service.c_str());
+  if (!IsOpen())
     {
-    ESP_LOGE(TAG, "mg_connect(%s) failed: no connection manager", address.c_str());
-    m_error = std::string("no connection manager");
-    if (m_waitcompletion != NULL)
-      {
-      vSemaphoreDelete(m_waitcompletion);
-      m_waitcompletion = NULL;
-      }
-    return;
+    return false;
     }
 
-  struct mg_connect_opts opts;
-  const char* err;
-  memset(&opts, 0, sizeof(opts));
-  opts.error_string = &err;
-  opts.user_data = this;
-  if (m_tls)
-    {
-    opts.ssl_ca_cert = MyOvmsTLS.GetTrustedList();
-    opts.ssl_server_name = m_server.c_str();
-    }
-
-  ESP_LOGD(TAG,"OvmsSyncHttpClient: Connect to %s",address.c_str());
-  m_waitcompletion = xSemaphoreCreateBinary();
-  if ((m_mgconn = mg_connect_opt(mgr, address.c_str(), MongooseCallbackEntry, opts)) == NULL)
-    {
-    ESP_LOGE(TAG, "mg_connect(%s) failed: %s", address.c_str(), err);
-    m_error = std::string(err);
-    if (m_waitcompletion != NULL)
-      {
-      vSemaphoreDelete(m_waitcompletion);
-      m_waitcompletion = NULL;
-      }
-    return;
-    }
-
-  if (m_buf) delete m_buf;
-  m_buf = new OvmsBuffer(4096);
-  m_body.clear();
-  m_inheaders = true;
-
-  ESP_LOGD(TAG, "OvmsSyncHttpClient: waiting for completion");
-  xSemaphoreTake(m_waitcompletion, portMAX_DELAY);
-  vSemaphoreDelete(m_waitcompletion);
-  m_waitcompletion = NULL;
-  }
-
-void OvmsSyncHttpClient::ConnectionOk(struct mg_connection *nc)
-  {
-  ESP_LOGD(TAG,"OvmsSyncHttpClient: ConnectionOk()");
-
-  std::string req(m_method);
+  // Now, we need to send the HTTP request...
+  // ESP_LOGI(TAG, "Server is %s, path is %s",server.c_str(),path.c_str());
+  std::string req(method);
   req.append(" ");
-  req.append(m_path);
+  req.append(path);
   req.append(" HTTP/1.0\r\nHost: ");
-  req.append(m_server);
+  req.append(server);
   req.append("\r\nUser-Agent: ");
   req.append(get_user_agent());
+  if (range_start > 0)
+    {
+    char range_hdr[48];
+    snprintf(range_hdr, sizeof(range_hdr), "\r\nRange: bytes=%u-", (unsigned)range_start);
+    req.append(range_hdr);
+    }
   req.append("\r\n\r\n");
-  mg_send(nc, req.c_str(), req.length());
-  }
-
-void OvmsSyncHttpClient::ConnectionFailed(struct mg_connection *nc)
-  {
-  ESP_LOGD(TAG,"OvmsSyncHttpClient: ConnectionFailed()");
-
-  if (m_waitcompletion != NULL)
+  if (Write(req.c_str(), req.length()) < 0)
     {
-    xSemaphoreGive(m_waitcompletion);
+    ESP_LOGE(TAG, "Unable to write to server connection");
+    Disconnect();
+    return false;
     }
-  }
 
-void OvmsSyncHttpClient::ConnectionTimeout(struct mg_connection *nc)
-  {
-  ESP_LOGD(TAG,"OvmsSyncHttpClient: ConnectionTimeout()");
-
-  if (m_waitcompletion != NULL)
+  m_buf = new OvmsBuffer(4096);
+  assert(m_buf);
+  bool inheaders = true;
+  // ESP_LOGI(TAG,"Reading headers...");
+  while((inheaders)&&(m_buf->PollSocket(m_sock, m_timeout_ms) > 0))
     {
-    xSemaphoreGive(m_waitcompletion);
-    }
-  }
-
-void OvmsSyncHttpClient::ConnectionClosed(struct mg_connection *nc)
-  {
-  ESP_LOGD(TAG,"OvmsSyncHttpClient: ConnectionClosed()");
-
-  if (m_inheaders)
-    {
-    if (m_error.empty())
-      m_error = std::string("Connection closed while processing headers");
-    }
-  else
-    {
-    if ((m_buffer_body)&&(m_body.length() != m_bodysize)&&(m_error.empty()))
+    // ESP_LOGI(TAG, "Now buffered %d bytes",m_buf->UsedSpace());
+    int k = m_buf->HasLine();
+    while ((inheaders)&&(k >= 0))
       {
-      ESP_LOGE(TAG,"OvmsSyncHttpClient: expected %d, actual %d", m_bodysize, m_body.length());
-      m_error = std::string("Premature connection close");
-      }
-    }
-
-  if (!m_buffer_body) ConnectionBodyFinish(nc);
-
-  if (m_waitcompletion != NULL)
-    {
-    xSemaphoreGive(m_waitcompletion);
-    }
-  }
-
-size_t OvmsSyncHttpClient::ConnectionData(struct mg_connection *nc, uint8_t* data, size_t len)
-  {
-  size_t consumed = 0;
-
-  if (m_inheaders)
-    {
-    // Add it to the buffer
-    size_t avail = m_buf->FreeSpace();
-    if (avail < len)
-      {
-      m_buf->Push(data,avail);
-      data += avail;
-      consumed += avail;
-      len -= avail;
-      }
-    else
-      {
-      m_buf->Push(data,len);
-      data += len;
-      consumed += len;
-      len = 0;
-      }
-
-    ConnectionHeaders(nc);
-    }
-
-  if (! m_inheaders)
-    {
-    size_t bu = m_buf->UsedSpace();
-    if (!m_buffer_body)
-      {
-      // Don't buffer the body...
-      if (bu > 0)
+      if (k == 0)
         {
-        uint8_t* buf = new uint8_t[bu];
-        m_buf->Pop(bu,buf);
-        ConnectionBodyData(nc,buf,bu);
-        delete [] buf;
+        inheaders = 0;
         }
-      if (len > 0)
+      else
         {
-        //ESP_LOGD(TAG, "OvmsSyncHttpClient:: body: append %d bytes",len);
-        ConnectionBodyData(nc,data,len);
-        consumed += len;
-        }
-      }
-    else
-      {
-      // Buffer the body...
-      if (bu > 0)
-        {
-        // Empty any remaining buffer left over from header processing
-        //ESP_LOGD(TAG, "OvmsSyncHttpClient:: body: buffer is %d bytes",bu);
-        uint8_t* buf = new uint8_t[bu];
-        m_buf->Pop(bu,buf);
-        m_body.append((const char*)buf,bu);
-        delete [] buf;
-        }
-      if (len > 0)
-        {
-        //ESP_LOGD(TAG, "OvmsSyncHttpClient:: body: append %d bytes",len);
-        m_body.append((const char*)data,len);
-        consumed += len;
-        }
-      }
-    }
-
-  return consumed;
-  }
-
-void OvmsSyncHttpClient::ConnectionHeaders(struct mg_connection *nc)
-  {
-  int k = m_buf->HasLine();
-  while ((m_inheaders)&&(k >= 0))
-    {
-    std::string header = m_buf->ReadLine();
-    ESP_LOGD(TAG, "OvmsSyncHttpClient:: header %s",header.c_str());
-    if (k == 0)
-      {
-      m_inheaders = false;
-      if (!m_buffer_body) ConnectionBodyStart(nc);
-      return;
-      }
-    else
-      {
-      if (header.compare(0,15,"Content-Length:") == 0)
-        {
-        m_bodysize = atoi(header.substr(15).c_str());
-        m_body.reserve(m_bodysize+1);
-        }
-      else if (header.compare(0,5,"HTTP/") == 0)
-        {
-        size_t space = header.find(' ');
-        if (space!=std::string::npos)
+        // ESP_LOGI(TAG, "Got response %s",m_buf->ReadLine().c_str());
+        std::string header = m_buf->ReadLine();
+        if (strncasecmp(header.c_str(), "Content-Length:", 15) == 0)
           {
-          m_responsecode = atoi(header.substr(space+1).c_str());
+          m_bodysize = atoi(header.substr(15).c_str());
+          m_has_content_length = true;
           }
+        else if (strncasecmp(header.c_str(), "Transfer-Encoding:", 18) == 0)
+          {
+          // Note: chunked transfer encoding support is currently limited to GetBodyAsString();
+          // neither BodyReadLine() nor BodyHasLine() will work correctly on a chunked transfer.
+          std::string encoding = header.substr(18);
+          for (std::string::iterator it = encoding.begin(); it != encoding.end(); ++it)
+            *it = tolower((unsigned char)*it);
+          m_chunked = encoding.find("chunked") != std::string::npos;
+          }
+        if (header.compare(0,5,"HTTP/") == 0)
+          {
+          size_t space = header.find(' ');
+          if (space!=std::string::npos)
+            {
+            m_responsecode = atoi(header.substr(space+1).c_str());
+            }
+          }
+        k = m_buf->HasLine();
         }
-      k = m_buf->HasLine();
       }
     }
+  if (inheaders)
+    {
+    ESP_LOGE(TAG, "Error: Premature end of server response");
+    Disconnect();
+    return false;
+    }
+
+  // Process the separator line
+  // m_buf->Diagnostics();
+  m_buf->ReadLine(); // Discard the empty header/body line
+
+  return true;
   }
 
-void OvmsSyncHttpClient::ConnectionBodyStart(struct mg_connection *nc)
+void OvmsHttpClient::Disconnect()
   {
+  if (m_buf != NULL)
+    {
+    delete m_buf;
+    m_buf = NULL;
+    }
+  OvmsNetTcpConnection::Disconnect();
   }
 
-void OvmsSyncHttpClient::ConnectionBodyData(struct mg_connection *nc, uint8_t* data, size_t len)
+ssize_t OvmsHttpClient::BodyRead(void *buf, size_t nbyte)
   {
+  if (m_buf == NULL)
+    {
+    m_buf = new OvmsBuffer(4096);
+    assert(m_buf);
+    }
+
+  if (m_buf->UsedSpace() == 0)
+    {
+    // fill buffer using select() (non-blocking):
+    ssize_t rlen = m_buf->PollSocket(m_sock, m_timeout_ms);
+    if (rlen <= 0) return rlen; // EOF or error
+    }
+
+  // read from buffer:
+  size_t n = m_buf->Pop(nbyte, (uint8_t*) buf);
+  return (ssize_t) n;
   }
 
-void OvmsSyncHttpClient::ConnectionBodyFinish(struct mg_connection *nc)
+// Note: BodyHasLine() and BodyReadLine() operate on the raw socket buffer and
+// will not work correctly on a chunked transfer (only GetBodyAsString() decodes chunks).
+int OvmsHttpClient::BodyHasLine()
   {
+  if (m_buf == NULL)
+    return -1;
+
+  if (m_buf->HasLine()<0)
+    {
+    m_buf->PollSocket(m_sock, m_timeout_ms);
+    // m_buf->Diagnostics();
+    }
+  return m_buf->HasLine();
   }
 
-bool OvmsSyncHttpClient::Request(std::string url, const char* method)
+std::string OvmsHttpClient::BodyReadLine()
   {
-  m_url = url;
-  m_method = method;
+  if (m_buf == NULL)
+    return std::string("");
 
-  ConnectionLaunch();
+  if (m_buf->HasLine()<0)
+    {
+    m_buf->PollSocket(m_sock, m_timeout_ms);
+    // m_buf->Diagnostics();
+    }
 
-  return (m_error.empty());
+  return m_buf->ReadLine();
   }
 
-std::string OvmsSyncHttpClient::GetBodyAsString()
-  {
-  return m_body;
-  }
-
-OvmsBuffer* OvmsSyncHttpClient::GetBodyAsBuffer()
-  {
-  if (m_buf) delete m_buf;
-
-  m_buf = new OvmsBuffer(m_body.length());
-  m_buf->Push((uint8_t*)m_body.c_str(),m_body.length());
-  m_body.clear();
-
-  return m_buf;
-  }
-
-int OvmsSyncHttpClient::GetResponseCode()
-  {
-  return m_responsecode;
-  }
-
-std::string OvmsSyncHttpClient::GetError()
-  {
-  return m_error;
-  }
-
-bool OvmsSyncHttpClient::HasError()
-  {
-  return (m_error.length() != 0);
-  }
-
-size_t OvmsSyncHttpClient::GetBodySize()
+size_t OvmsHttpClient::BodySize()
   {
   return m_bodysize;
   }
 
-void OvmsSyncHttpClient::Reset()
+int OvmsHttpClient::ResponseCode()
+  {
+  return m_responsecode;
+  }
+
+static bool http_read_line(OvmsHttpClient& http, std::string& line)
+  {
+  line.clear();
+  char ch;
+  while (line.size() < 1024)
+    {
+    ssize_t n = http.BodyRead(&ch, 1);
+    if (n != 1)
+      return false;
+    if (ch == '\n')
+      {
+      if (!line.empty() && line[line.size() - 1] == '\r')
+        line.erase(line.size() - 1);
+      return true;
+      }
+    line += ch;
+    }
+  return false;
+  }
+
+std::string OvmsHttpClient::GetBodyAsString()
+  {
+  std::string body;
+
+  if (!IsOpen())
+    {
+    ESP_LOGE(TAG, "http request failed");
+    return body;
+    }
+
+  if (m_chunked)
+    {
+    // Note: chunked transfer encoding is only decoded here in GetBodyAsString();
+    // neither BodyReadLine() nor BodyHasLine() will work correctly on a chunked transfer.
+    char rbuf[512];
+    std::string line;
+    bool failed = false;
+    bool done = false;
+
+    while (!done && !failed)
+      {
+      if (!http_read_line(*this, line))
+        {
+        failed = true;
+        break;
+        }
+
+      if (line.empty())
+        {
+        failed = true;
+        break;
+        }
+
+      size_t extension = line.find(';');
+      if (extension != std::string::npos)
+        line.erase(extension);
+
+      if (line.empty())
+        {
+        failed = true;
+        break;
+        }
+      for (std::string::const_iterator it = line.begin(); it != line.end(); ++it)
+        {
+        if (!isxdigit((unsigned char)*it))
+          {
+          failed = true;
+          break;
+          }
+        }
+      if (failed)
+        break;
+
+      errno = 0;
+      char* end = NULL;
+      unsigned long chunk_size = strtoul(line.c_str(), &end, 16);
+      if (errno == ERANGE || end == line.c_str() || *end != '\0')
+        {
+        failed = true;
+        break;
+        }
+
+      if (chunk_size == 0)
+        {
+        while (true)
+          {
+          if (!http_read_line(*this, line))
+            {
+            failed = true;
+            break;
+            }
+          if (line.empty())
+            {
+            done = true;
+            break;
+            }
+          }
+        break;
+        }
+
+      size_t remaining = chunk_size;
+      while (remaining > 0)
+        {
+        size_t request_size = (remaining < sizeof(rbuf)) ? remaining : sizeof(rbuf);
+        ssize_t n = BodyRead(rbuf, request_size);
+        if (n <= 0)
+          {
+          failed = true;
+          break;
+          }
+        body.append(rbuf, (size_t)n);
+        remaining -= n;
+        }
+      if (failed)
+        break;
+
+      char delimiter[2];
+      size_t received = 0;
+      while (received < sizeof(delimiter))
+        {
+        ssize_t n = BodyRead(delimiter + received, sizeof(delimiter) - received);
+        if (n <= 0)
+          {
+          failed = true;
+          break;
+          }
+        received += n;
+        }
+      if (failed || delimiter[0] != '\r' || delimiter[1] != '\n')
+        {
+        failed = true;
+        break;
+        }
+      }
+
+    if (failed || !done)
+      {
+      ESP_LOGE(TAG, "Invalid or incomplete chunked HTTP response body");
+      body.clear();
+      }
+    else
+      {
+      m_bodysize = body.size();
+      }
+    Disconnect();
+    return body;
+    }
+
+  size_t expected = BodySize();
+  body.reserve(expected);
+
+  uint8_t rbuf[512];
+  size_t filesize = 0;
+  ssize_t k;
+  while ((k = BodyRead(rbuf,512)) > 0)
+    {
+    filesize += k;
+    body.append((const char*)rbuf,k);
+    }
+  Disconnect();
+
+  if (m_has_content_length && filesize != expected)
+    {
+    ESP_LOGE(TAG, "Download file size (%d) does not match expected (%d)", filesize, expected);
+    body.clear();
+    }
+  else if (!m_has_content_length)
+    {
+    m_bodysize = filesize;
+    }
+
+  return body;
+  }
+
+void OvmsHttpClient::Reset()
   {
   if (m_buf)
     {
     delete m_buf;
     m_buf = NULL;
     }
-  m_inheaders = false;
   m_bodysize = 0;
   m_responsecode = 0;
+  m_chunked = false;
+  m_has_content_length = false;
   }

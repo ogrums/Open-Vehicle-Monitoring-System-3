@@ -47,10 +47,15 @@ static const char *TAG = "module";
 #ifdef CONFIG_HEAP_TASK_TRACKING
 #include "esp_heap_task_info.h"
 #endif
+#ifdef CONFIG_HEAP_TRACING
+#include "esp_heap_trace.h"
+#endif
 #include "ovms_boot.h"
 #include "ovms_mutex.h"
 #include "ovms_notify.h"
+#include "ovms_ota.h"
 #include "string_writer.h"
+#include "buffered_shell.h"
 
 #define MAX_TASKS 30
 #define DUMPSIZE 1000
@@ -78,6 +83,13 @@ static void must(OvmsWriter* writer)
 
 static void module_memory(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc, const char* const* argv)
   {
+  size_t free_8bit = heap_caps_get_free_size(MALLOC_CAP_8BIT|MALLOC_CAP_INTERNAL);
+  size_t free_32bit = heap_caps_get_free_size(MALLOC_CAP_32BIT|MALLOC_CAP_INTERNAL);
+  size_t lgst_8bit = heap_caps_get_largest_free_block(MALLOC_CAP_8BIT|MALLOC_CAP_INTERNAL);
+  size_t free_spiram = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
+  size_t lgst_spiram = heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM);
+  writer->printf("Free RAM: 8bit=%zu-%zu 32bit=%zu SPIRAM=%zu-%zu bytes\n\n",
+    lgst_8bit, free_8bit, free_32bit-free_8bit, lgst_spiram, free_spiram);
   must(writer);
   }
 
@@ -424,7 +436,7 @@ static void print_blocks(OvmsWriter* writer, TaskHandle_t task, bool leaks)
         break;
     if (j == numafter)
       {
-      writer->printf("- t=%.15s s=%4d a=%p\n", name.bytes,
+      writer->printf("- t=%.15s s=%4" PRId32 " a=%p\n", name.bytes,
         before[i].size, before[i].address);
       ++count;
       }
@@ -454,7 +466,7 @@ static void print_blocks(OvmsWriter* writer, TaskHandle_t task, bool leaks)
         {
         for (int pi=0; pi<32; pi++)
           pbuf[pi] = isprint(((char*)p)[pi]) ? ((char*)p)[pi] : '.';
-        writer->printf("  t=%.15s s=%4d a=%p  %08X %08X %08X %08X %08X %08X %08X %08X | %-32.32s\n",
+        writer->printf("  t=%.15s s=%4" PRId32 " a=%p  %08X %08X %08X %08X %08X %08X %08X %08X | %-32.32s\n",
           name.bytes, after[i].size, p, p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], pbuf);
         }
       size += after[i].size;
@@ -490,7 +502,7 @@ static void print_blocks(OvmsWriter* writer, TaskHandle_t task, bool leaks)
         {
         for (int pi=0; pi<32; pi++)
           pbuf[pi] = isprint(((char*)p)[pi]) ? ((char*)p)[pi] : '.';
-        writer->printf("+ t=%.15s s=%4d a=%p  %08X %08X %08X %08X %08X %08X %08X %08X | %-32.32s\n",
+        writer->printf("+ t=%.15s s=%4" PRId32 " a=%p  %08X %08X %08X %08X %08X %08X %08X %08X | %-32.32s\n",
           name.bytes, after[i].size, p, p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], pbuf);
         }
       size += after[i].size;
@@ -771,14 +783,30 @@ static void module_tasks(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, in
           }
         uint32_t total = (uint32_t)taskstatus[i].pxStackBase >> 16;
         uint32_t used = total - ((uint32_t)taskstatus[i].pxStackBase & 0xFFFF);
+
+#if ESP_IDF_VERSION_MAJOR >= 5
+        int core = xTaskGetCoreID(taskstatus[i].xHandle);
+#else
         int core = xTaskGetAffinity(taskstatus[i].xHandle);
+#endif
         uint32_t runtime = taskstatus[i].ulRunTimeCounter - last_runtime[taskstatus[i].xTaskNumber];
-        writer->printf("%08X %4u %s %-15s %5u %5u %5u %7u%7u%7u  %c %3d %3.0f%% %3d/%2d\n", taskstatus[i].xHandle,
+#if ESP_IDF_VERSION_MAJOR >= 4
+        writer->printf("%08" PRIX32 " %4u %s %-15s %5" PRIu32 " %5" PRIu32 " %5" PRIu32 " %7u%7u%7u  %c %3d %3.0f%% %3d\n",
+          (uint32_t)taskstatus[i].xHandle,
+          taskstatus[i].xTaskNumber, states[taskstatus[i].eCurrentState], taskstatus[i].pcTaskName,
+          used, total - taskstatus[i].usStackHighWaterMark, total, heaptotal, heap32bit, heapspi,
+          (core == tskNO_AFFINITY) ? '*' : '0'+core, taskstatus[i].uxCurrentPriority,
+          diff_totalruntime ? ((float) runtime / diff_totalruntime * 100) : 0.0f,
+          taskstatus[i].uxBasePriority);
+#else
+        writer->printf("%08" PRIX32 " %4u %s %-15s %5" PRIu32 " %5" PRIu32 " %5" PRIu32 " %7u%7u%7u  %c %3d %3.0f%% %3d/%2d\n",
+          (uint32_t)taskstatus[i].xHandle,
           taskstatus[i].xTaskNumber, states[taskstatus[i].eCurrentState], taskstatus[i].pcTaskName,
           used, total - taskstatus[i].usStackHighWaterMark, total, heaptotal, heap32bit, heapspi,
           (core == tskNO_AFFINITY) ? '*' : '0'+core, taskstatus[i].uxCurrentPriority,
           diff_totalruntime ? ((float) runtime / diff_totalruntime * 100) : 0.0f,
           taskstatus[i].uxBasePriority, taskstatus[i].uxMutexesHeld);
+#endif
         if (showStack)
           {
           uint32_t* stack = (uint32_t*)(pxTaskGetStackStart(taskstatus[i].xHandle) + total);
@@ -788,7 +816,7 @@ static void module_tasks(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, in
             uint32_t word = *topstack++;
             if ((word & 0xFF000000) == 0x80000000)
               {
-              writer->printf("  %p", word - 0x40000000);
+              writer->printf("  %#" PRIx32, word - 0x40000000);
               }
             }
           writer->printf("\n");
@@ -835,7 +863,8 @@ static void module_tasks_data(int verbosity, OvmsWriter* writer, OvmsCommand* cm
   uint32_t diff_totalruntime = totalruntime - last_totalruntime;
 
   // output task count & total runtime diff:
-  buf.printf("*-OVM-DebugTasks,1,86400,%u,%u", n, diff_totalruntime);
+  //  - v2: +<handle>
+  buf.printf("*-OVM-DebugTasks,2,86400,%u,%" PRIu32, n, diff_totalruntime);
 
   // output tasks sorted by xTaskNumber:
   num = 0;
@@ -861,11 +890,11 @@ static void module_tasks_data(int verbosity, OvmsWriter* writer, OvmsCommand* cm
         //  ,<num>,<name>,<state>
         //  ,<stack_now>,<stack_max>,<stack_total>
         //  ,<heaptotal>,<heap32bit>,<heapspi>
-        //  ,<runtime>
-        buf.printf(",%u,%-.15s,%s,%u,%u,%u,%u,%u,%u,%u",
+        //  ,<runtime>,<handle>
+        buf.printf(",%u,%-.15s,%s,%" PRIu32 ",%" PRIu32 ",%" PRIu32 ",%u,%u,%u,%" PRIu32 ",%p",
           taskstatus[i].xTaskNumber, taskstatus[i].pcTaskName, states[taskstatus[i].eCurrentState],
           used, total - taskstatus[i].usStackHighWaterMark, total,
-          heaptotal, heap32bit, heapspi, runtime);
+          heaptotal, heap32bit, heapspi, runtime, taskstatus[i].xHandle);
 
         ++j;
         break;
@@ -885,11 +914,325 @@ static void module_tasks_data(int verbosity, OvmsWriter* writer, OvmsCommand* cm
     }
   }
 
+
+/**
+ * capture_putc: memory capturing utility for ets_printf() output, to be installed via ets_install_putc1()
+ *   -- see module_check_heap_integrity() for complete usage
+ */
+static portMUX_TYPE capture_spinlock = portMUX_INITIALIZER_UNLOCKED;
+static char* capture_buf = NULL;
+static size_t capture_size = 0;
+static void capture_putc(char c)
+  {
+  // reserve last byte for '\0' termination:
+  if (capture_buf && capture_size > 1)
+    {
+    *capture_buf++ = c;
+    capture_size--;
+    }
+  }
+
+/**
+ * module_check_heap_integrity: perform heap integrity check, output results to memory buffer (0-terminated)
+ * 
+ * Note: the buffer will only contain details if heapok == false.
+ * 
+ * @param buf           -- buffer address
+ * @param size          -- buffer capacity
+ * @return heapok       -- true = heap integrity valid
+ */
+bool module_check_heap_integrity(char* buf, size_t size)
+  {
+  bool heapok;
+  portENTER_CRITICAL(&capture_spinlock);
+  
+  // capture ets_printf() output:
+  capture_buf = buf;
+  capture_size = size;
+  ets_install_putc1(capture_putc);
+
+  // run heap integrity check:
+  heapok = heap_caps_check_integrity_all(true);
+  
+  // terminate captured output if any:
+  *capture_buf = 0;
+
+  // restore ets_printf() default:
+  ets_install_uart_printf();
+  capture_buf = NULL;
+  capture_size = 0;
+  
+  portEXIT_CRITICAL(&capture_spinlock);
+
+  if (!heapok)
+    {
+    // set crash debug flag and emit signal:
+    MyBoot.SetHeapCorruption();
+    }
+
+  return heapok;
+  }
+
+/**
+ * module_check_heap_integrity: perform heap integrity check, output results to OvmsWriter
+ * 
+ * Note: will additionally output a "heap OK" info if the heap is valid.
+ * 
+ * @param verbosity     -- channel capacity
+ * @param OvmsWriter    -- channel
+ * @return heapok       -- true = heap integrity valid
+ */
+bool module_check_heap_integrity(int verbosity, OvmsWriter* writer)
+  {
+  size_t outbufsize = (verbosity > 4096) ? 4096 : verbosity;
+  char* outbuf = new char[outbufsize];
+  if (!outbuf)
+    {
+    writer->puts("ERROR: out of memory!");
+    return false;
+    }
+
+  bool heapok = module_check_heap_integrity(outbuf, outbufsize);
+  if (!heapok)
+    {
+    writer->write(outbuf, strlen(outbuf));
+    }
+  else
+    {
+    writer->puts("Heap integrity OK");
+    }
+
+  delete [] outbuf;
+  return heapok;
+  }
+
+/**
+ * module_check: shell command "module check"
+ */
 static void module_check(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc, const char* const* argv)
   {
-  heap_caps_check_integrity_all(true);
+  std::string cmdname = cmd->GetName();
+
+  if (cmdname == "alert")
+    {
+    module_check_heap_alert(verbosity, writer);
+    }
+  else
+    {
+    module_check_heap_integrity(verbosity, writer);
+    }
   }
+
+/**
+ * module_check_heap_alert: check for and send one-off alert notification on heap corruption
+ * 
+ *    To enable the check every 5 minutes, set config "module" "debug.heap" to "yes".
+ * 
+ *    To add custom checks, call from your code, or register event scripts as needed.
+ *    Example: perform heap integrity check when the server V2 gets stopped:
+ *      vfs echo "module check alert" /store/events/server.v2.stopped/90-checkheap
+ * 
+ * @param verbosity     -- optional: channel capacity (default 0)
+ * @param OvmsWriter    -- optional: channel (default NULL)
+ * @return heapok       -- false = heap corrupted/full
+ */
+bool module_check_heap_alert(int verbosity /*=0*/, OvmsWriter* writer /*=NULL*/)
+  {
+  static bool module_check_alert_sent = false;
+
+  // only send once:
+  if (module_check_alert_sent)
+    {
+    if (writer)
+      writer->puts("Heap corrupted");
+    return false;
+    }
+
+  size_t outbufsize = 4096;
+  char* outbuf = new char[outbufsize];
+  if (!outbuf)
+    {
+    if (writer)
+      writer->puts("ERROR: out of memory!");
+    else
+      ESP_LOGE(TAG, "module_check_heap_alert: out of memory!");
+    return false; // corruption state unknown, treat as "not ok"
+    }
+
+  bool heapok = module_check_heap_integrity(outbuf, outbufsize);
+  if (!heapok)
+    {
+    MyNotify.NotifyStringf("alert", "debug.heap.corruption",
+      "Heap corruption detected, reboot advised ASAP!\n"
+      "Please forward including task records and system log:\n\n"
+      "%s", outbuf);
+    module_check_alert_sent = true;
+    if (writer)
+      writer->puts("Heap corrupted, alert sent");
+    }
+  else
+    {
+    if (writer)
+      writer->puts("Heap integrity OK");
+    }
+
+  delete [] outbuf;
+  return heapok;
+  }
+
 #endif // NOGO
+
+
+
+/**
+ * module_trace: shell commands for heap tracing
+ *  see: https://docs.espressif.com/projects/esp-idf/en/v3.3/api-reference/system/heap_debug.html#heap-tracing
+ */
+
+#ifndef CONFIG_HEAP_TRACING
+
+static void module_trace(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc, const char* const* argv)
+  {
+  writer->puts("ERROR: Heap tracing not available (needs CONFIG_HEAP_TRACING=Y)");
+  }
+
+#else
+
+static heap_trace_record_t* trace_records = NULL;
+static size_t trace_num_records = 0;
+static unsigned trace_ccount_ref = 0;
+static uint32_t trace_logtime_ref = 0;
+static bool trace_paused = false;
+
+static void module_trace_dump(char* buf, size_t size)
+  {
+  portENTER_CRITICAL(&capture_spinlock);
+  
+  // capture ets_printf() output:
+  capture_buf = buf;
+  capture_size = size;
+  ets_install_putc1(capture_putc);
+
+  // dump heap tracing status:
+  heap_trace_dump();
+  
+  // terminate captured output if any:
+  *capture_buf = 0;
+
+  // restore ets_printf() default:
+  ets_install_uart_printf();
+  capture_buf = NULL;
+  capture_size = 0;
+  
+  portEXIT_CRITICAL(&capture_spinlock);
+  }
+
+static void module_trace(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc, const char* const* argv)
+  {
+  std::string cmdname = cmd->GetName();
+
+  if (cmdname == "start")
+    {
+    if (trace_records)
+      {
+      writer->puts("ERROR: heap tracing already started, stop before restart");
+      return;
+      }
+
+    // Records must be in internal RAM:
+    int num_records = (argc >= 1) ? atoi(argv[0]) : 500;
+    if (num_records < 10) num_records = 10;
+    trace_records = (heap_trace_record_t*)InternalRamMalloc(sizeof(heap_trace_record_t) * num_records);
+    if (!trace_records)
+      {
+      writer->printf("ERROR: insufficient internal memory for %d records, try less (need %d bytes/record)\n",
+        num_records, sizeof(heap_trace_record_t));
+      return;
+      }
+
+    trace_num_records = num_records;
+    trace_ccount_ref = xthal_get_ccount();
+    trace_logtime_ref = esp_log_timestamp();
+
+    if (heap_trace_init_standalone(trace_records, num_records) != ESP_OK
+        || heap_trace_start(HEAP_TRACE_ALL) != ESP_OK)
+      {
+      writer->puts("ERROR: start tracing failed");
+      free(trace_records);
+      trace_records = NULL;
+      return;
+      }
+
+    writer->printf("Heap tracing started at ccount 0x%08x = logtime %u, recording %d allocations\n",
+      trace_ccount_ref, trace_logtime_ref, num_records);
+    trace_paused = false;
+    return;
+    }
+
+  // all other commands need tracing started:
+  if (!trace_records)
+    {
+    writer->puts("Heap tracing not started");
+    return;
+    }
+
+  if (cmdname == "stop")
+    {
+    heap_trace_stop();
+    free(trace_records);
+    trace_records = NULL;
+    trace_num_records = 0;
+    writer->puts("Heap tracing stopped");
+    }
+  else if (cmdname == "pause")
+    {
+    heap_trace_stop();
+    trace_paused = true;
+    writer->printf("Heap tracing paused, recorded %d/%d allocations\n",
+      heap_trace_get_count(), trace_num_records);
+    }
+  else if (cmdname == "resume")
+    {
+    trace_ccount_ref = xthal_get_ccount();
+    trace_logtime_ref = esp_log_timestamp();
+    heap_trace_resume();
+    trace_paused = false;
+    writer->printf("Heap tracing resumed at ccount 0x%08x = logtime %u\n",
+      trace_ccount_ref, trace_logtime_ref);
+    }
+  else if (cmdname == "dump")
+    {
+    // A dump regularly needs <= 81 bytes + 2x 21 bytes stack info + 32 bytes task info per record,
+    //  + <= 213 bytes for additional info. Leave some headroom:
+    size_t bufsize = trace_num_records * (116 + 2*11*CONFIG_HEAP_TRACING_STACK_DEPTH) + 256;
+    // … = 16256 bytes for 100 records at standard stack trace depth of 2
+    // Note: we need to ignore the writer's preferred verbosity here, as the dump exceeds
+    //  COMMAND_RESULT_VERBOSE (65535) bytes already with 410 records -- our standard shells
+    //  (USB console, web shell, V2 command execution) have been tested with 1000 records.
+    //if (bufsize > verbosity) bufsize = verbosity;
+    char* buf = new char[bufsize];
+    if (!buf)
+      {
+      writer->puts("ERROR: out of memory!");
+      return;
+      }
+    module_trace_dump(buf, bufsize);
+    writer->printf("Heap tracing started/resumed at ccount 0x%08x = logtime %u\n",
+      trace_ccount_ref, trace_logtime_ref);
+    writer->write(buf, strlen(buf));
+    delete [] buf;
+    }
+  else // "status"
+    {
+    writer->printf("Heap tracing %s, started/resumed at ccount 0x%08x = logtime %u, recorded %d/%d allocations\n",
+      trace_paused ? "paused" : "running",
+      trace_ccount_ref, trace_logtime_ref,
+      heap_trace_get_count(), trace_num_records);
+    }
+  }
+
+#endif // CONFIG_HEAP_TRACING
+
 
 static void module_fault(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc, const char* const* argv)
   {
@@ -915,6 +1258,139 @@ static void module_reset(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, in
   MyBoot.Restart();
   }
 
+static void module_sleep(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc, const char* const* argv)
+  {
+  int seconds = 0;
+  struct tm spec = {};
+  spec.tm_wday = -1;
+  spec.tm_year = -1;
+  bool have_timespec = false;
+
+  // The esp-idf strptime implementation doesn't return NULL on some mismatches but
+  // instead returns the string start, so we use a wrapper to get POSIX behaviour:
+  auto my_strptime = [](const char *s, const char *format, struct tm *tm) -> bool
+    {
+    char *r = strptime(s, format, tm);
+    return (r && r != s);
+    };
+
+  // Time specification: [weekday|YYYY-mm-dd] [HH:MM[:SS]] | <seconds>
+  for (int i = 0; i < argc; i++)
+    {
+    struct tm part = {};
+
+    // check for weekday name:
+    if (my_strptime(argv[i], "%A", &part) || my_strptime(argv[i], "%a", &part))
+      {
+      spec.tm_wday = part.tm_wday;
+      have_timespec = true;
+      continue;
+      }
+
+    // check for date:
+    if (my_strptime(argv[i], "%Y-%m-%d", &part))
+      {
+      spec.tm_year = part.tm_year;
+      spec.tm_mon = part.tm_mon;
+      spec.tm_mday = part.tm_mday;
+      have_timespec = true;
+      continue;
+      }
+
+    // check for time:
+    if (my_strptime(argv[i], "%H:%M:%S", &part) || my_strptime(argv[i], "%H:%M", &part))
+      {
+      spec.tm_hour = part.tm_hour;
+      spec.tm_min = part.tm_min;
+      spec.tm_sec = part.tm_sec;
+      have_timespec = true;
+      continue;
+      }
+
+    // check for seconds:
+    seconds = atoi(argv[i]);
+    if (seconds > 0) break;
+    }
+
+  time_t utnow = time(NULL);
+  time_t utwaketime;
+  struct tm timeinfo;
+
+  if (have_timespec)
+    {
+    // wakeup time specified, calculate second difference to now:
+    struct tm waketime = {};
+    struct tm *tmu = NULL;
+
+    if (spec.tm_year >= 0)
+      {
+      // absolute date:
+      waketime.tm_year = spec.tm_year;
+      waketime.tm_mon = spec.tm_mon;
+      waketime.tm_mday = spec.tm_mday;
+      }
+    else
+      {
+      // date relative to today:
+      tmu = localtime_r(&utnow, &timeinfo);
+      if (spec.tm_wday >= 0)
+        {
+        int daydiff = (spec.tm_wday == tmu->tm_wday) ? 7 : ((7 + spec.tm_wday - tmu->tm_wday) % 7);
+        time_t tday = utnow + daydiff * 24 * 60 * 60;
+        tmu = localtime_r(&tday, &timeinfo);
+        }
+      waketime.tm_year = tmu->tm_year;
+      waketime.tm_mon = tmu->tm_mon;
+      waketime.tm_mday = tmu->tm_mday;
+      }
+
+    waketime.tm_hour = spec.tm_hour;
+    waketime.tm_min = spec.tm_min;
+    waketime.tm_sec = spec.tm_sec;
+
+    // make unix time from spec:
+    waketime.tm_isdst = -1;
+    utwaketime = mktime(&waketime);
+
+    if (utwaketime <= utnow && spec.tm_year < 0)
+      {
+      // relative time in the past, shift by 24 hours:
+      time_t tday = utnow + 24 * 60 * 60;
+      tmu = localtime_r(&tday, &timeinfo);
+      waketime.tm_year = tmu->tm_year;
+      waketime.tm_mon = tmu->tm_mon;
+      waketime.tm_mday = tmu->tm_mday;
+      utwaketime = mktime(&waketime);
+      }
+
+    seconds = utwaketime - utnow;
+    }
+  else
+    {
+    // time span specified:
+    utwaketime = utnow + seconds;
+    }
+
+  // Accomodate shutdown & boot time:
+  if (seconds < 60)
+    {
+    writer->puts("ERROR: invalid or past time specification");
+    }
+  else
+    {
+    // Output info:
+    char buf[100];
+    struct tm *tmwaketime = localtime_r(&utwaketime, &timeinfo);
+    strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S %Z", tmwaketime);
+    ESP_LOGI(TAG, "Sleeping until %s = %u seconds ...\n", buf, seconds);
+    writer->printf("Sleeping until %s = %u seconds ...\n", buf, seconds);
+
+    // Enter sleep mode:
+    vTaskDelay(1000/portTICK_PERIOD_MS);
+    MyBoot.DeepSleep(utwaketime);
+    }
+  }
+
 static void module_perform_factoryreset(OvmsWriter* writer)
   {
   const esp_partition_t* p = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_FAT, "store");
@@ -929,28 +1405,51 @@ static void module_perform_factoryreset(OvmsWriter* writer)
 
   if (writer)
     {
-    writer->printf("Store partition is at %08x size %08x\n", p->address, p->size);
+    writer->printf("Store partition is at %08" PRIx32 " size %08" PRIx32 "\n", p->address, p->size);
     writer->puts("Unmounting configuration store...");
     }
   else
     {
-    ESP_LOGI(TAG, "Store partition is at %08x size %08x", p->address, p->size);
+    ESP_LOGI(TAG, "Store partition is at %08" PRIx32 " size %08" PRIx32, p->address, p->size);
     ESP_LOGI(TAG, "Unmounting configuration store...");
     }
   MyConfig.unmount();
 
   if (writer)
-    writer->printf("Erasing %d bytes of flash...\n",p->size);
+    writer->printf("Erasing %" PRId32 " bytes of flash...\n",p->size);
   else
-    ESP_LOGI(TAG, "Erasing %d bytes of flash...", p->size);
-  spi_flash_erase_range(p->address, p->size);
+    ESP_LOGI(TAG, "Erasing %" PRId32 " bytes of flash...", p->size);
 
+  esp_err_t err = esp_partition_erase_range(p, 0, p->size);
+  if (ESP_OK != err)
+    {
+    if (writer)
+      writer->printf("Factory reset of configuration store failed: %s\n", esp_err_to_name(err));
+    else
+      ESP_LOGE(TAG, "Factory reset of configuration store failed: %s", esp_err_to_name(err));
+    return;
+    }
+
+  // If we're running on the intermediate (dual store) partition scheme, the factory reset
+  //  is an attempt to fix store migration issues, so request update autocontinuation:
+  bool req_partition_update = (ovms_partition_table_get_type() == OVMS_FlashPartition_34);
   if (writer)
-    writer->puts("Factory reset of configuration store complete and reboot now...");
+    {
+    writer->printf("Factory reset of configuration store complete, rebooting now %s...\n",
+      req_partition_update ? "into partition update mode" : "");
+    if (req_partition_update)
+      writer->puts("!! Do not power off the module while the upgrade is running !!");
+    }
   else
-    ESP_LOGW(TAG, "Factory reset of configuration store complete and reboot now...");
+    {
+    ESP_LOGW(TAG, "Factory reset of configuration store complete, rebooting now %s...",
+      req_partition_update ? "into partition update mode" : "");
+    if (req_partition_update)
+      ESP_LOGW(TAG, "!! Do not power off the module while the upgrade is running !!");
+    }
   vTaskDelay(1000/portTICK_PERIOD_MS);
   MyBoot.Restart();
+  if (req_partition_update) MyBoot.SetPartitionUpdate();
   }
 
 bool module_factory_reset_yesno(OvmsWriter* writer, void* ctx, char ch)
@@ -971,8 +1470,13 @@ bool module_factory_reset_yesno(OvmsWriter* writer, void* ctx, char ch)
 
 static void module_factory_reset(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc, const char* const* argv)
   {
-  if (argc == 1 && strcmp(argv[0], "-noconfirm") == 0)
+  if (argc > 0)
     {
+    if (strcmp(argv[0], "-noconfirm") != 0)
+      {
+      cmd->PutUsage(writer);
+      return;
+      }
     module_perform_factoryreset(writer);
     }
   else
@@ -986,8 +1490,22 @@ static void module_eventhandler(std::string event, void* data)
   {
   if (event == "ticker.300")
     {
-    if (MyConfig.GetParamValueBool("module", "debug.tasks", false))
+    bool debug_heap_alert = MyConfig.GetParamValueBool("module", "debug.heap.alert");
+    bool debug_tasks      = MyConfig.GetParamValueBool("module", "debug.tasks");
+
+    if (debug_heap_alert)
+      {
+      if (module_check_heap_alert() == false)
+        {
+        // heap corrupted, inhibit task debugging (would abort()):
+        debug_tasks = false;
+        }
+      }
+
+    if (debug_tasks)
+      {
       module_tasks_data(0, NULL, NULL, 0, NULL);
+      }
     }
 
 #ifdef CONFIG_OVMS_COMP_SDCARD
@@ -1030,12 +1548,30 @@ static void module_summary(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, 
   writer->puts("\nModule");
   writer->printf("  Version:  %s\n",StandardMetrics.ms_m_version->AsString().c_str());
   writer->printf("  Hardware: %s\n",StandardMetrics.ms_m_hardware->AsString().c_str());
-  writer->printf("  12v:      %0.1fv\n",StandardMetrics.ms_v_bat_12v_voltage->AsFloat());
 
-#ifdef CONFIG_OVMS_COMP_MODEM
+  size_t free_8bit = heap_caps_get_free_size(MALLOC_CAP_8BIT|MALLOC_CAP_INTERNAL);
+  size_t free_32bit = heap_caps_get_free_size(MALLOC_CAP_32BIT|MALLOC_CAP_INTERNAL);
+  size_t lgst_8bit = heap_caps_get_largest_free_block(MALLOC_CAP_8BIT|MALLOC_CAP_INTERNAL);
+  size_t free_spiram = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
+  size_t lgst_spiram = heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM);
+  writer->printf("  Free RAM: 8bit=%zu-%zu 32bit=%zu SPIRAM=%zu-%zu bytes\n",
+    lgst_8bit, free_8bit, free_32bit-free_8bit, lgst_spiram, free_spiram);
+
+  writer->printf("  12V:      %0.1fV\n",StandardMetrics.ms_v_bat_12v_voltage->AsFloat());
+
+  std::string sum_df = BufferedShell::ExecuteCommand(std::string("vfs df"), true);
+  replace_substrings(sum_df, "\n", "\n  ");
+  writer->printf("\nStorage\n  %s", sum_df.c_str());
+
+#ifdef CONFIG_OVMS_COMP_WIFI
   writer->puts("");
-  MyPeripherals->m_modem->SupportSummary(writer, true);
-#endif // #ifdef CONFIG_OVMS_COMP_MODEM
+  MyPeripherals->m_esp32wifi->SupportSummary(writer);
+#endif // #ifdef CONFIG_OVMS_COMP_CELLULAR
+
+#ifdef CONFIG_OVMS_COMP_CELLULAR
+  writer->puts("");
+  MyPeripherals->m_cellular_modem->SupportSummary(writer, true);
+#endif // #ifdef CONFIG_OVMS_COMP_CELLULAR
 
   MyConfig.SupportSummary(writer);
 
@@ -1068,7 +1604,34 @@ class OvmsModuleInit
     OvmsCommand* cmd_trigger = cmd_module->RegisterCommand("trigger","Trigger framework");
     cmd_trigger->RegisterCommand("twdt","Trigger task watchdog timeout",module_trigger_twdt);
     cmd_module->RegisterCommand("reset","Reset module",module_reset);
-    cmd_module->RegisterCommand("check","Check heap integrity",module_check);
+    cmd_module->RegisterCommand("sleep","Enter sleep mode", module_sleep,
+      "[weekday|YYYY-mm-dd] [HH:MM[:SS]] | <seconds>\n"
+      "Shutdown all components and enter deep sleep for a time span or until a specific time.\n"
+      "Day defaults to today. Weekdays set the next matching day and may be abbreviated.\n"
+      "Time defaults to 00:00 and is expected in local time. A past time today sets that time tomorrow.\n"
+      "Wakeup time needs to be set at least 60 seconds from now.\n"
+      "Actual wakeup is scheduled 15 seconds before the time set to accomodate boot time.\n"
+      "Note: the ESP32 internal clock isn't precise and has a temperature depending drift,\n"
+      "so expect random deviations in both directions on long sleep periods.\n"
+      "Examples:\n"
+      " - sleep for 30 minutes: module sleep 1800\n"
+      " - sleep until monday 6:30: module sleep monday 06:30\n"
+      , 1, 2);
+
+    OvmsCommand* cmd_check = cmd_module->RegisterCommand("check","Check heap integrity",module_check);
+    cmd_check->RegisterCommand("alert", "Check for and send one-off alert on heap corruption", module_check);
+
+    OvmsCommand* cmd_trace = cmd_module->RegisterCommand("trace", "Heap tracing", module_trace);
+    cmd_trace->RegisterCommand("start", "Start tracing", module_trace,
+      "[num_records]\n"
+      "Defaults to tracing 500 allocations, min 10. Note: buffer needs to be in internal RAM.\n",
+      0, 1);
+    cmd_trace->RegisterCommand("stop", "Stop tracing", module_trace);
+    cmd_trace->RegisterCommand("pause", "Pause tracing", module_trace);
+    cmd_trace->RegisterCommand("resume", "Resume tracing", module_trace);
+    cmd_trace->RegisterCommand("status", "Show tracing status", module_trace);
+    cmd_trace->RegisterCommand("dump", "Dump traced allocations", module_trace);
+
     cmd_module->RegisterCommand("summary","Show module summary",module_summary);
     OvmsCommand* cmd_factory = cmd_module->RegisterCommand("factory","MODULE FACTORY framework");
     cmd_factory->RegisterCommand("reset","Factory Reset module",module_factory_reset,"[-noconfirm]",0,1);

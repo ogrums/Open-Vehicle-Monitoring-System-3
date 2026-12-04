@@ -33,7 +33,9 @@ static const char *TAG = "ovms-net-http";
 
 #include "ovms.h"
 #include "ovms_nethttp.h"
+#ifdef CONFIG_MG_ENABLE_SSL
 #include "ovms_tls.h"
+#endif
 #include "ovms_utils.h"
 #include "ovms_buffer.h"
 
@@ -56,7 +58,7 @@ OvmsNetHttpAsyncClient::~OvmsNetHttpAsyncClient()
     }
   }
 
-bool OvmsNetHttpAsyncClient::Request(std::string url, const char* method)
+bool OvmsNetHttpAsyncClient::Request(std::string url, const char* method, double timeout)
   {
   m_url = url;
   m_method = method;
@@ -109,12 +111,17 @@ bool OvmsNetHttpAsyncClient::Request(std::string url, const char* method)
   memset(&opts, 0, sizeof(opts));
   if (m_tls)
     {
-    opts.ssl_ca_cert = MyOvmsTLS.GetTrustedList();
-    opts.ssl_server_name = m_server.c_str();
+    #ifdef CONFIG_MG_ENABLE_SSL
+      opts.ssl_ca_cert = MyOvmsTLS.GetTrustedList();
+      opts.ssl_server_name = m_server.c_str();
+    #else
+      ESP_LOGE(TAG, "OvmsNetHttpAsyncClient: SSL support disabled");
+      return false;
+    #endif
     }
 
   m_httpstate = NetHttpConnecting;
-  return Connect(m_dest, opts);
+  return Connect(m_dest, opts, timeout);
   }
 
 int OvmsNetHttpAsyncClient::ResponseCode()
@@ -193,7 +200,7 @@ size_t OvmsNetHttpAsyncClient::IncomingData(void *data, size_t length)
         {
         // Process the header
         ESP_LOGD(TAG, "OvmsNetHttpAsyncClient Headers got %s", header.c_str());
-        if (header.compare(0,15,"Content-Length:") == 0)
+        if (strncasecmp(header.c_str(), "Content-Length:", 15) == 0)
           {
           m_bodysize = atoi(header.substr(15).c_str());
           ESP_LOGD(TAG, "OvmsNetHttpAsyncClient content-length is %d", m_bodysize);

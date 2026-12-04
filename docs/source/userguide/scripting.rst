@@ -19,8 +19,16 @@ directory are executed. Event scripts are executed in alphanumerical order of th
 practice is to prefix script names with 2-3 digit numbers in steps of 10 or 100 (i.e. first script 
 named ``50-…``), so new scripts can easily be integrated at a specific place.
 
+.. note::
+  Commands executed from event scripts **block the event processing** while running. Blocking for
+  too long can cause issues for other event handlers and can trigger a watchdog reboot.
+
+  Beginning with main release 3.3.006 (edge 3.3.005-723), you can use the new ``run``
+  command to execute long running commands in a background task, with the command
+  output being sent as a notification. See ``run ?`` for details.
+
 Output of background scripts without console association (e.g. event scripts) will be sent to the 
-log with tag ``script`` at "info" level.
+log with tag ``ovms-duk-util`` at "info" level.
 
 Note that the developer building firmware can optionally set the ``OVMS_DEV_SDCARDSCRIPTS`` build 
 flag. If that is set, then the system will also check ``/sd/scripts`` and ``/sd/events`` for 
@@ -183,6 +191,106 @@ As the module is actually loaded into the global context this way just like usin
 anything else using the module API (e.g. a web plugin) will also work after evaluation.
 
 
+-----------
+Heap Memory
+-----------
+
+Due to limitations of the general esp-idf system memory management, Duktape will normally use
+the custom memory manager `umm_malloc by Ralph Hempel <https://github.com/rhempel/umm_malloc>`_.
+
+``umm_malloc`` needs a dedicated chunk of the system memory to work with. The default for Duktape
+is 512 KB (taken from SPIRAM), which is normally sufficient even for extended scripting. If you
+need more RAM, the size can be changed by ``config set module duktape.heapsize <size_in_KB>``.
+Maximum allowed size is 1024 KB. The heap size needs to be configured at Duktape startup and
+cannot be changed while Duktape is running. To reconfigure the heap size, set the new configuration
+and do a ``script reload``.
+
+Call ``meminfo()`` to query the current heap memory usage status. The function returns an object
+containing some standard and some memory library internal info. The shell command ``script meminfo``
+outputs the object in JSON format. Example::
+
+  OVMS# script meminfo
+  {
+    "totalBytes": 524224,
+    "usedBytes": 273344,
+    "freeBytes": 250880,
+    "largestFreeBytes": 180608,
+    "memlib": "umm",
+    "ummTotalEntries": 2723,
+    "ummUsedEntries": 2615,
+    "ummFreeEntries": 108,
+    "ummTotalBlocks": 16382,
+    "ummUsedBlocks": 8542,
+    "ummFreeBlocks": 7840,
+    "ummMaxFreeContiguousBlocks": 5644,
+    "ummUsageMetric": 108,
+    "ummFragmentationMetric": 27
+  }
+
+"largestFreeBytes" is the largest block of contiguous memory available. Note these values will
+change by some amount between the garbage collection runs done every 60 seconds, the maximum
+usage will be just before the garbage collection, and the base line just after.
+
+"memlib" tells about the memory manager in use, the following fields are the internal state
+variables and statistics of that manager (having the memlib name as a name prefix). These
+can be useful to monitor the memory management load and performance.
+
+If running a firmware configured to use the default system memory manager, the output will
+look like this::
+
+  OVMS# script meminfo
+  {
+    "totalBytes": 4072176,
+    "usedBytes": 415996,
+    "freeBytes": 3656180,
+    "largestFreeBytes": 3635864,
+    "memlib": "sys",
+    "sysMinimumFreeBytes": 3653072,
+    "sysAllocatedBlocks": 6013,
+    "sysFreeBlocks": 454,
+    "sysTotalBlocks": 6467
+  }
+
+
+-----------------------------------------
+Plugin/Script Integration Recommendations
+-----------------------------------------
+
+Keep in mind Duktape is slow, single threaded, and the engine needs to process all system events in 
+a timely manner to avoid overflowing the event queue. A plugin needs to be as nice as possible to 
+the system environment, and use as little as possible Duktape processing time on each invocation.
+
+Use asynchronous API calls and patterns whenever possible. Some synchronous API calls meanwhile have 
+better asynchronous alternatives, for example ``OvmsPoller.Poll.Request()`` should be preferred over 
+the older synchronous ``OvmsVehicle.ObdRequest()`` call.
+
+Some operations are always stressful for the system, this includes especially file writes, as these 
+need to be done either on the SD card (via SPI) or on the internal flash memory, requiring flash erase 
+and reprogramming. While Duktape itself is running at a rather low process priority, flashing needs 
+to temporarily disable interrupts, so saving a file can have negative impact on time-critical tasks 
+as for example low-latency CAN responders needed by some vehicles.
+
+Some operations are stressful depending on the current network conditions. For example performing 
+periodic HTTP requests may be no issue while using a WiFi network, but use up precious bandwidth when 
+currently using a slow cellular connection.
+
+Plugins performing potentially stressful operations shall pause or reduce their activities as far as 
+possible during essential and critical system phases like an OTA update.
+
+To detect critical phases, listen to the respective system events. Stop/throttle periodic file writes 
+and network requests after receiving the ``ota.flash.starting`` event, restart/unthrottle when 
+receiving ``ota.flash.abort`` (``ota.flash.done`` normally means a reboot is due).
+
+Shut down plugin operation cleanly when receiving the ``system.shuttingdown`` event, which tells 
+the module is going to shut down either for a reboot or for a deep sleep phase.
+
+If your plugin is especially targeted towards interaction with an interactive client (e.g. an App), 
+listen to ``app.connected`` and ``app.disconnected`` and/or check the peers count metrics, to set 
+the plugin awake/dormant accordingly.
+
+Check the other available system events and metrics for more indicators applicable.
+
+
 --------------------------------------
 Internal Objects and Functions/Methods
 --------------------------------------
@@ -203,6 +311,8 @@ method::
     },
     "assert": function () { [native code] },
     "print": function () { [native code] },
+    "write": function () { [native code] },
+    "meminfo": function () { [native code] },
     "OvmsCommand": {
       "Exec": function Exec() { [native code] }
     },
@@ -268,9 +378,18 @@ Global Context
     Print the given string on the current terminal. If no terminal (for example a background script) then
     print to the system console as an informational message.
 
+- ``write(string/Uint8Array)``
+    Write the given string or Uint8Array to the current output channel (i.e. terminal/HTTP connection).
+    Use this to transfer binary data to a reader.
+
+- ``meminfo()``
+    Returns an object containing the current heap memory status (see `Heap Memory`_).
+
 - ``performance.now()``
     Returns monotonic time since boot in milliseconds, with microsecond resolution.
 
+
+.. _javascript-serialization:
 
 JSON
 ^^^^
@@ -299,8 +418,68 @@ format. Both by default insert spacing and indentation for readability and accep
   builtins and `Duktape JSON <https://github.com/svaarala/duktape/blob/master/doc/json.rst>`_
   for explanations of these).
   
-  For example, ``Duktape.enc('JC', data)`` is equivalent to ``JSON.format(data, false)`` except for
-  the representation of functions. Using the ``JX`` encoding will omit unnecessary quotings.
+  For example, ``Duktape.enc('jc', data)`` is equivalent to ``JSON.format(data, false)`` except for
+  the representation of functions. Using the ``jx`` encoding will omit unnecessary quotings.
+
+
+.. warning:: All Duktape JSON encoders and decoders have a very high performance penalty
+  and **should be avoided for large objects or frequent encoding/decoding**, with large
+  being any object larger than a handful of configuration or state variables.
+  
+  For general data storage and exchange with the web UI, **use the CBOR serialization instead**.
+
+
+CBOR
+^^^^
+
+**CBOR** is a binary serialization format, and especially with Duktape the better alternative
+over JSON for storage and data transmission, if human readability isn't required.
+
+"CBOR" stands for "Concise Binary Object Representation". See https://cbor.io/
+for details on the specification and available implementations. CBOR isn't necessarily more
+compact in storage space, but can be encoded and decoded much faster and with much less memory
+overhead as JSON.
+
+Duktape implements CBOR support by the builtin ``CBOR.encode()`` and ``CBOR.decode()`` methods:
+
+- ``enc = CBOR.encode(data)``
+    Encode data (any Javascript data) to CBOR format (result is an ArrayBuffer)
+- ``data = CBOR.decode(enc)``
+    Decode CBOR format (ArrayBuffer/Uint8Array) to Javascript data
+
+CBOR support in Duktape is still `considered experimental <https://duktape.org/guide.html#builtin-cbor>`_,
+but the underlying implementation is mature.
+
+CBOR also isn't part of the standard browser builtin Javascript APIs yet, so the OVMS
+web framework includes the `cbor-js library by Patrick Gansterer <https://github.com/paroga/cbor-js>`_
+(same API as on the Duktape side).
+
+The webserver command API supports binary output from commands & Javascript API methods,
+and the output can be passed to ``CBOR.decode()`` directly.
+
+**Example:**
+
+The following scheme shows how to transmit a javascript data object from the module
+backend into the web frontend:
+
+.. code-block:: javascript
+  
+  // Module backend:
+  backend.getdata = function () {
+    var mydata = { pi: 3.141, fib: [ 0,1,1,2,3,5,8,13 ] };
+    write(CBOR.encode(mydata));
+  };
+  
+  // Web frontend:
+  loadjs({ command: "backend.getdata()", output: "binary" }).done((stream) => {
+    var mydata = CBOR.decode(stream);
+  });
+
+For full examples, see the "AuxBatMon" and "PwrMon" plugins.
+
+.. note:: When loading CBOR data via ``VFS.Load()``, you need to set the ``binary`` option
+  to true, so the loader will return a ``Uint8Array`` instead of a standard string.
+
 
 
 HTTP
@@ -501,6 +680,62 @@ See :doc:`/plugin/auxbatmon/README` for a complete application usage example.
     }
 
 
+.. note:: **Saving to and loading from SD card:**
+  
+  When storing plugin data on an SD card, the plugin needs to take care of the SD card
+  being mounted later in the boot process than the scripts are loaded. Plugins
+  additionally may need to take into account, that the user may replace the SD card
+  any time.
+  
+  When trying to save or load from an unmounted SD, ``error`` will be set to
+  ``volume not mounted``. If this happens during plugin initialization, the plugin
+  should subscribe to the SD mount event to retry the load/save as soon as the SD card
+  becomes available.
+  
+  **Code scheme:**
+
+  .. code-block:: javascript
+    
+    var storeFile = "/sd/usr/history.cbor";
+    var listen_sdmount = null;
+    var history = {};
+    
+    function loadStoreFile() {
+      VFS.Load({
+        path: storeFile,
+        binary: true,
+        done: function(data) {
+          print(storeFile + " loaded\n");
+          history = CBOR.decode(data);
+          startRecording();
+        },
+        fail: function(error) {
+          print(storeFile + ": " + this.error + "\n");
+          if (!listen_sdmount && this.error == "volume not mounted") {
+            // retry once after SD mount:
+            listen_sdmount = PubSub.subscribe("sd.mounted", loadStoreFile);
+          } else {
+            startRecording();
+          }
+        }
+      });
+    }
+    
+    function startRecording() {
+      if (listen_sdmount) {
+        PubSub.unsubscribe(listen_sdmount);
+        listen_sdmount = null;
+      }
+      PubSub.subscribe(tickerEvent, ticker); // for example
+    }
+    
+    if (storeFile) {
+      loadStoreFile();
+    } else {
+      startRecording();
+    }
+
+
 
 PubSub
 ^^^^^^
@@ -519,6 +754,18 @@ The above example created a function ``myTicker`` in global context, to print ou
 Then, the ``PubSub.subscribe`` module method is used to subscribe to the ``ticker.10`` event and have it call
 ``myTicker`` every ten seconds. The result is "Event: ticker.10" printed once every ten seconds.
 
+PubSub interprets events similar to MQTT as **hierarchical topics**, with dots separating the levels.
+It delivers the events in multiple passes, with each new pass removing the last dotted part of the topic
+(i.e. bottom-up), so the most specific subscriptions will be called first. The handler is always called
+with the original event/topic name. So to e.g. catch all events ``vehicle.charge.…``, you can simply
+subscribe to ``vehicle.charge`` and inspect the actual event name in your handler:
+
+.. code-block:: javascript
+
+  PubSub.subscribe("vehicle.charge", function (event) {
+    print("Got charging related event: " + event);
+  });
+
 - ``id = PubSub.subscribe(topic, handler)``
     Subscribe the function ``handler`` to messages of the given topic. Note that types are not limited to
     OVMS events. The method returns an ``id`` to be used to unsubscribe the handler.
@@ -534,7 +781,7 @@ OvmsCommand
 ^^^^^^^^^^^
 
 - ``str = OvmsCommand.Exec(command)``
-    The OvmsCommand object exposes one method “Exec”. This method is passed a single parameter as the command
+    The OvmsCommand object “Exec” method is passed a single parameter as the command
     to be executed, runs that command, and then returns the textual output of the command as a string. For
     example::
 
@@ -543,6 +790,47 @@ OvmsCommand
         This is reset #0 since last power cycle
         Detected boot reason: PowerOn (1/14)
         Crash counters: 0 total, 0 early
+
+    .. note::
+      Commands executed via ``OvmsCommand.Exec()`` **block the Duktape process** while running. Blocking for
+      too long can cause issues for the general event processing and can trigger a watchdog reboot.
+
+      Beginning with main release 3.3.006 (edge 3.3.005-723), you can use the new ``run``
+      command to execute long running commands in a background task, with the command
+      output being sent as a notification. See ``run ?`` for details.
+
+
+- ``OvmsCommand.Register( function(cmd, argv){}, parent, command, description, param_description, minargs, maxargs)``
+    The OvmsCommand “Register” functions registers a JS function as command on the cli.
+    A second call to RegisterCommand with the same will update the details of same command.
+
+    For security reasons commands can only be added as sub-commands to select top-level commands.
+    The 'usr' command is the default one, and will be auto-created as needed with the first registered command.
+
+    Currently supported is
+
+    =============== =============
+    Command         Auto-create
+    =============== =============
+    usr             yes
+    xhiq usr        yes
+    =============== =============
+
+    The function call-back should take 2 parameters and will pass:
+    - the command being called (with '/' separating paths eg: "command/subcommand").
+    - an array of the arguments to the command.
+    example::
+
+      mycommand = function(c, argv){
+        print("Hello: "+c+"\n");
+        if (argv.length == 0)
+          print("Simple\n");
+        else {
+          for (s in argv)
+            print("Script: "+argv[s]+"\n")
+        }
+      }
+      OvmsCommand.Register(mycommand, "usr", "sample", "Sample Command", "{[string]}", 0, 4)
 
 OvmsConfig
 ^^^^^^^^^^
@@ -572,13 +860,13 @@ for plugins. You can add new config instances simply by setting them, for exampl
 Read plugin configuration example:
 
 .. code-block:: javascript
-  
+
   // Set default configuration:
   var cfg = { level: 100, enabled: "no" };
-  
+
   // Read user configuration:
   Object.assign(cfg, OvmsConfig.GetValues("usr", "myplugin."));
-  
+
   if (cfg["enabled"] == "yes") {
     print("I'm enabled at level " + Number(cfg["level"]));
   }
@@ -627,14 +915,31 @@ Note: to get the actual GPS coordinates, simply read metrics ``v.p.latitude``, `
 OvmsMetrics
 ^^^^^^^^^^^
 
-- ``str = OvmsMetrics.Value(metricname [,decode])``
+- ``bool = OvmsMetrics.HasValue(metricname)``
+    Returns whether the specified metric has a defined value.
+    Returns undefined if metric is un-registered.
+- ``bool = OvmsMetrics.IsStale(metricname)``
+    Returns whether the specified metric is "stale" (has been marked stale or has not been set within the staleness period).
+    Returns undefined if metric is un-registered.
+- ``bool = OvmsMetrics.IsFresh(metricname)``
+    Returns whether the specified metric is "fresh" (defined, set since reboot, and not stale).
+    Returns undefined if metric is un-registered.
+- ``num = OvmsMetrics.Age(metricname)``
+    Returns the age in (monotonic) seconds of the specified metric.
+    Returns undefined if metric is un-registered.
+- ``str = OvmsMetrics.Value(metricname [,unitcode] [,decode])``
     Returns the typed value (default) or string representation (with ``decode`` = false)
-    of the metric value.
-- ``num = OvmsMetrics.AsFloat(metricname)``
-    Returns the float representation of the metric value.
+    of the metric value optionally converted to the specified unit.
+    Invalid ``unitcode`` or ``metricname`` will return invalid.
+    Mismatched ``unitcode`` will be ignored.
+- ``num = OvmsMetrics.AsFloat(metricname [,unitcode])``
+    Returns the float representation of the metric value, optionally converted
+    to the supplied unit.
+    Un-registered ``metricname`` or invalid ``unitcode`` will return invalid.
+    Mismatched ``unitcode`` will be ignored.
 - ``str = OvmsMetrics.AsJSON(metricname)``
     Returns the JSON representation of the metric value.
-- ``obj = OvmsMetrics.GetValues([filter] [,decode])``
+- ``obj = OvmsMetrics.GetValues([filter] [,unitcode] [,decode])``
     Returns an object of all metrics matching the optional name filter/template (see below),
     by default decoded into Javascript types (i.e. numerical values will be JS numbers, arrays
     will be JS arrays etc.). The object returned is a snapshot, the values won't be updated.
@@ -647,6 +952,20 @@ OvmsMetrics
     
     The ``decode`` argument defaults to ``true``, pass ``false`` to retrieve the metrics
     string representations instead of typed values.
+
+    The ``unitcode`` argument allows units to be converted (amongst the same types of untits).
+    The special unit codes "native", "metric" and "imperial" can also be used.
+    Specifying an invalid ``unitcode`` will return invalid.
+    Mismatched ``unitcode`` will be ignored on those metricnames that don't match.
+
+    For ``OvmsMetrics.Value`` and ``OvmsMetrics.GetValues`` if a ``unitcode`` is specified
+    in addition to passing ``false`` to the ``decode`` argument, then the metric is
+    returned as a string with any unit specifiers.
+
+.. code-block:: javascript
+
+  // Get the speed as a string with units ( eg: 37.4km/h )
+  var speed  = OvmsMetrics.Value("v.b.range.speed", "native", false)
 
 With the introduction of the ``OvmsMetrics.GetValues()`` call, you can get multiple metrics
 at once and let the system decode them for you. Using this you can for example do:
@@ -704,7 +1023,7 @@ The OvmsVehicle object is the most comprehensive, and exposes several methods to
     Return the type of the currently loaded vehicle module
 - ``success = OvmsVehicle.Wakeup()``
     Wakeup the vehicle (return TRUE if successful)
-- ``success = OvmsVehicle.Homelink(button,durationms)``
+- ``success = OvmsVehicle.Homelink(button, durationms)``
     Fire the given homelink button
 - ``success = OvmsVehicle.ClimateControl(onoff)``
     Turn on/off climate control
@@ -731,6 +1050,354 @@ The OvmsVehicle object is the most comprehensive, and exposes several methods to
 - ``success = OvmsVehicle.StopCooldown()``
     Stop the cooldown charge
 
+- ``result = OvmsVehicle.ObdRequest(arguments)``
+    Perform OBD/UDS request (synchronous)
+
+    Pass the request parameters using the ``arguments`` object:
+
+    - ``txid``: the CAN ID to send the request to (or 0x7df for broadcast)
+    - ``rxid``: the CAN ID to expect the response at (or 0 for broadcast)
+    - ``request``: the request to send, either a hex encoded string or an Uint8Array
+    - ``bus``: optional CAN bus device name, default "can1"
+    - ``timeout``: optional timeout in milliseconds, default 3000
+    - ``protocol``: optional protocol to use, default 0 = ``ISOTP_STD`` -- see ``vehicle.h`` for other protocols
+
+    The ``result`` object will have these properties:
+
+    - ``error``: 0 = no error, else the error code, with negative ranges being system errors,
+      positive codes are OBD/UDS response error codes (NRCs)
+    - ``errordesc``: a human readable error description
+    - ``response``: only on success: the binary response (Uint8Array)
+    - ``response_hex``: only on success: hex encoded response (string)
+
+    **Example**:
+
+    .. code-block:: javascript
+      
+      // Establish diagnostic session with an ECU:
+      var res = OvmsVehicle.ObdRequest({ txid: 0x765, rxid: 0x7cf, request: "1003" });
+      if (res.error)
+        print(res.errortext);
+      else
+        print(res.response_hex);
+
+- ``success = OvmsVehicle.AuxMon.Enable( [ LowThreshholdV [, ChargeThreshholdV] ] )``
+    Enable the 12v Auxiliary battery monitor. This will enable the ``vehicle.aux.12v.*`` events to fire.
+    Useful for preventing battery drain by only polling ECUs when necessary (on certain cars).
+- ``OvmsVehicle.AuxMon.Disable()``
+    Disable the 12v Auxiliary battery monitor.
+- ``Obj = OvmsVehicle.AuxMon.Status()``
+    Returns the status of the Auxiliary battery monitor.
+    A 'dip' is a temporary lowering of the voltage.
+    A 'blip' is a temporary raising of the voltage.
+    
+    .. code-block:: javascript
+      
+      {
+        "enabled": <boolean>,
+        "low_threshold": <float>,     // The voltage below which is considered low-voltage (status="low")
+        "charge_threshold": <float>,  // The voltage above which is considered charging (status="charging*")
+        "short_avg": <float>,         // The current 'short period' (2s) average.
+        "long_avg": <float>,          // The current 'long period' (8s) average.
+        "state": <string>,            // On of: normal, charging, charging.dip, charging.blip, blip, dip, low
+      }
+
+
+~~~~~~~~~~~~~~~~~~~~~~~~~~~
+OvmsVehicle Command Plugins
+~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Most vehicles do not implement all standard vehicle commands. When trying to execute
+one of these, the system will respond with "not implemented". Using the ``OvmsVehicle``
+object, you can register your own handlers for these. This applies to the following
+functions:
+
+- ``OvmsVehicle.Wakeup()``
+- ``OvmsVehicle.Homelink(button, durationms)``
+- ``OvmsVehicle.ClimateControl(onoff)``
+- ``OvmsVehicle.Lock(pin)``
+- ``OvmsVehicle.Unlock(pin)``
+- ``OvmsVehicle.Valet(pin)``
+- ``OvmsVehicle.Unvalet(pin)``
+- ``OvmsVehicle.SetChargeMode(mode)``
+- ``OvmsVehicle.SetChargeCurrent(limit)``
+- ``OvmsVehicle.SetChargeTimer(onoff, start)``
+- ``OvmsVehicle.StartCharge()``
+- ``OvmsVehicle.StopCharge()``
+- ``OvmsVehicle.StartCooldown()``
+- ``OvmsVehicle.StopCooldown()``
+
+**Note:** this normally only works for commands not implemented by the vehicle.
+Vehicles **may** also allow custom handlers to replace their default implementation,
+ask a vehicle maintainer if you miss/need this option for your vehicle.
+
+To register your own command handler for any of these, simply assign a Javascript
+function to the respective ``OvmsVehicle`` property. Your custom function shall
+accept the same arguments as the native handler and return a boolean value to
+reflect success (``true``) or failure (``false``).
+
+**Example**
+
+A common use case for this is implementing your own variant of "Homelink", which is
+basically only available in hardware on Tesla Roadsters, yet accessible in the App
+for other vehicles as well as a means to execute other commands.
+
+The following example code shows how to register a custom "Homelink" handler doing
+an HTTP API call:
+
+.. code-block:: javascript
+
+  OvmsVehicle.Homelink = function(button, durationms) {
+    const debug = false;   // set to true to log full server response
+    const notify = false;  // set to true to enable failure push notification
+    const fndesc = "Homelink " + button;
+
+    HTTP.Request({
+      url: "https://your.api.server/action?button=" + button,
+      done: function() { print(fndesc + " OK"); },
+      fail: function() { const msg = fndesc + " FAILED: " + this.error; print(msg);
+        if (notify) OvmsNotify.Raise("alert", "homelink", msg); },
+      always: function() { if (debug) print(JSON.stringify(this.response||this)); }
+    });
+
+    return true;
+  }
+
+(Due to the HTTP request being asynchronous, the command function can only return
+true when called. Enable the push notification to get an alert on failure.)
+
+After running this code for a vehicle not implementing the homelink command itself,
+you can let the module do the HTTP API call by selecting one of the three button
+options in the App, as well as by executing the ``homelink`` shell command.
+
+To load this plugin automatically on boot, add the code to ``ovmsmain.js``, either
+inline or by loading a lib module (see `Persistent JavaScript`_).
+
+OvmsDBC
+^^^^^^^
+
+The Ovms DBC object represents the DBC file management sub-system. It has the following methods:
+
+- ``loaded = OvmsDBC.Load(name, dbcfile)``: Loads the dbc file under the given name.
+- ``OvmsDBC.Unload(name)``: Unloads the dbc file.
+- ``obj = OvmsDBC.Get(name)``: Exports the dbc file as a string.
+
+OvmsPoller
+^^^^^^^^^^
+
+The Ovms Poller object represents the poller sub-system. It contains the following methods:
+
+- ``isregistered = OvmsPoller.RegisterBus(bus, mode, speed [,dbcfile])``: Register the can bus
+
+  - ``bus``: The can bus number (``1`` or ``can1``)
+  - ``mode``: The bus mode ('listen' or 'active')
+  - ``speed``: The speed (baud) of the bus (33333, 50000, 83333, 100000, 125000, 250000, 500000 or 1000000).
+    This can be 0 if it is specifed in the dbcfile.
+  - ``dbcfile``: The name of the loaded dbcfile if required.
+
+- ``OvmsPoller.PowerDown(bus)``: Power down the specified bus.
+- ``ispaused = OvmsPoller.GetPaused()``: Return true if the poller is paused by the system/user.
+- ``ispaused = OvmsPoller.GetUserPaused()``: Return true if the poller is paused by the user.
+- ``OvmsPoller.Pause()``: Pause the poller (adds User poller pause)
+- ``OvmsPoller.Resume()``: Remove the User poller pause.
+- ``OvmsPoller.Trace({ poller: true, txrx: false })``: Enable traces for poller/txrx tasks.
+  Enabling trace still requires that 'Verbose' or 'Debug' levels (depending) for the
+  'vehicle-poll' debug tags are set.
+  The flag ``poller`` refers to the poller task itself (relatively safe) and ``txrx`` refers to the Can TX/RX task
+  (not safe, especially for some cars).
+- ``tracemodes = OvmsPoller.GetTraceStatus()``: Return the current trace mode for the respective 'tasks'. Eg
+
+  .. code-block:: javascript
+
+    { "poller": true, "txrx": false }
+
+The poller object also contains a ``Times`` property for the OBD Poll-Time tracing
+which contains the following methods:
+
+- ``isrunning = OvmsPoller.Times.GetStarted()``: Returns true if the time-tracing is enabled
+- ``OvmsPoller.Times.Start``: Starts the timer-tracing
+- ``OvmsPoller.Times.Stop``: Stops the timer-tracing
+- ``OvmsPoller.Times.Reset()``: Reset the timers (doesn't affect their current state).
+- ``OvmsPoller.Times.GetStatus()``: Gets the status of the various times. This returns an object
+  of this format:
+
+  .. code-block:: javascript
+
+    return_value = {
+      "started": true,
+      "items": {
+        "Poll:PRI" : {
+          "count_hz":    1,
+          "avg_util_pm": 0.529,
+          "peak_util_pm":0.652,
+          "avg_time_ms": 0.052,
+          "peak_time_ms":1.516
+        },
+        "Poll:SRX": {
+          "count_hz":    1.47,
+          "avg_util_pm": 0.302,
+          "peak_util_pm":0.44,
+          "avg_time_ms": 0.02,
+          "peak_time_ms":0.573
+        },
+        "RxCan1[778]": {
+          "count_hz":    0.74,
+          "avg_util_pm": 0.427,
+          "peak_util_pm":0.826,
+          "avg_time_ms": 0.063,
+          "peak_time_ms":1.872
+        },
+        "RxCan1[7a8]": {
+          "count_hz":    0.35,
+          "avg_util_pm": 0.183,
+          "peak_util_pm":0.355,
+          "avg_time_ms": 0.052,
+          "peak_time_ms":1.382
+        },
+        "TxCan1[7b3]": {
+          "count_hz":    0.07,
+          "avg_util_pm": 0.005,
+          "peak_util_pm":0.01,
+          "avg_time_ms": 0.007,
+          "peak_time_ms":0.099
+        },
+        "TxCan1[7c6]": {
+          "count_hz":    0,
+          "avg_util_pm": 0,
+          "peak_util_pm":0.009,
+          "avg_time_ms": 0.004,
+          "peak_time_ms":0.098
+        },
+        "Cmd:State": {
+          "count_hz":    0,
+          "avg_util_pm": 0,
+          "peak_util_pm":0,
+          "avg_time_ms": 0.011,
+          "peak_time_ms":0.109
+        }
+      },
+
+      "tot_count_hz": 11.76,
+      "tot_util_pm": 6.247,
+      "tot_time_ms": 4.628
+    };
+
+
+The ``Poll`` object is for the polling subsystem and has the following methods:
+
+- | ``OvmsPoller.Poll.Add( list_ident, bus, dbc_file, poll_list [, poll_offset])``
+  | Adds a poll list to the poller.
+
+  +-----------------+--------------------------------------------------------+
+  | ``list_ident``  | Unique name to identify this list of polls.            |
+  +-----------------+--------------------------------------------------------+
+  | ``bus``         | Name of bus (eg "can1")                                |
+  +-----------------+--------------------------------------------------------+
+  | ``dbc_file``    | * Set to true to use the default dbc file on the bus   |
+  |                 |   for decoding. (decode sections ignored)              |
+  |                 | * Set to a name to use the specifed dbc file.          |
+  +-----------------+--------------------------------------------------------+
+  | ``poll_list``   | Set to an object defined below:                        |
+  +-----------------+--------------------------------------------------------+
+  | ``poll_offset`` | (optional) Offset of 4 poll states. Default is [0..3]  |
+  |                 | but an offset of 4 would be states 4..7                |
+  +-----------------+--------------------------------------------------------+
+
+     .. code-block:: javascript
+
+       poll_list = [
+         {
+           "send": {
+              "txid": <int>,
+              "rxid": <int>,
+              "timeout": <int>,  // [Opt] in ms, default: 3000
+              "protocol": <int>|"Std"|"ExtAdr"|"ExtFrame"|"VWTP20", // [Opt] default: Std/0 (ISOTP_STD, see vehicle_common.h)
+              "pid": <int>,      // [Opt] PID (otherwise embedded in request for backwards compatibility)
+              "type": <int>,     // [Opt] type (defaults to READDATA type 0x22)
+              "request": <string>|<Uint8Array>,   // hex encoded string or binary byte array
+            },
+           "states": [ t0, t1, t2, t3 ], // Repeating poll states (offset by 'poll_offset' param) only 4 allowed.
+           "shift": [ t0, t1, t2, t3 ], // Poll time shift per state in seconds.
+           "decode": { // [Not used if dbc_decode is true]
+             <metric.name>|<value_name> :
+               {
+               // [Opt] Section conditional on other flags.
+               "match": {
+                 "name": <value_name>, // The value to multiplex off.
+                 // A list of values/ranges to match the value of value_name specified.
+                 "values": [
+                    v1, | { "from": v1, "to": v2 }  // Either a single value or a range object.
+                 ]
+               },
+
+               "start": <offset>,  // [Opt] start in bytes
+               "len": <len>,  //[Opt] Length in bytes (default 1 byte)
+
+               // [Opt] Bit Start/Length within defined bytes (or whole entry if start not specified)
+               "bitstart": <offset>, // Adds to 'start'. (Defaults to 0 for little-endian, and 7 for big-endian)
+               "bitlen": <len>,   // overrides 'len' (effectively defaults to 8*len)
+
+               "factor": <mult>,      // [Opt] Multiple applied to value (default 1).
+               "offset": <offset>,    // [Opt] Offset in bytes (default 0).
+               "unit": <unit>,        // [Opt] Ovms Unit (ensures the final value is in the correct internal units).
+               "datatype": "int-be|uint-be|int-le|uint-le|flag",
+               "values":  // [Opt] Map of values to strings to set to the ovms unit
+                 {
+                 <n1>: <string1>,
+                 <n2>: <string2>
+                 }
+               }
+           }
+         }
+       ]
+
+- | ``OvmsPoller.Poll.Remove([busno,]list_ident)``
+  | Removes the poll list ``list_ident``.
+- | ``OvmsPoller.Poll.GetState([busno])``
+  | Gets the 'poll state' (for the bus)
+- | ``OvmsPoller.Poll.SetState([busno,] state)``
+  | Sets the 'poll state' (for the bus)
+- | ``OvmsPoller.Poll.SetTrace(bool)``
+  | Sets the trace mode for Duktape Polling configurations
+- | ``OvmsPoller.Poll.Request(request, callback_obj)``
+  | Performs a once-off asynchronous OBD request.
+
+  - ``request``: Description of the request
+
+  .. code-block:: javascript
+
+    {
+      "txid": <int>,
+      "rxid": <int>,
+      ["bus": <string>,]    // default: "can1"
+      ["timeout": <int>,]   // in ms, default: 3000
+      ["protocol": <int>,]  // default: 0 = ISOTP_STD, see vehicle_common.h
+      ["pid": <int>,]       // PID (otherwise embedded in request with type)
+      ["type": <int>,]      // Package type (defaults to READDATA type 0x22 if pid specified)
+      ["request": <string>|<Uint8Array>,]  // hex encoded string or binary byte array
+    }
+
+  - ``callback_obj``: Call-backs for success and failed calls.
+    The call-backs both accept a single object as a parameter.
+
+    .. code-block:: javascript
+
+     {
+       "success": function( success-object ) { },
+       "failed": function( failed-object ) { }
+     }
+
+    - ``success-object``: An object of the following format -
+
+    .. code-block:: javascript
+
+      { "type": <int>, "txid": <int>, "rxid": <int>, "pid": <int>, "data": <BufferObject> }
+
+    - ``failed-object``: An object of the following format -
+
+    .. code-block:: javascript
+
+      { "type": <int>, "txid": <int>, "rxid": <int>, "pid": <int>, "errorcode": <int> }
 
 --------------
 Test Utilities
@@ -765,6 +1432,13 @@ Customize to your needs. If you want to test a plugin, simply replace the ``scri
 command by ``script reload`` followed by some ``script eval`` calls to your plugin API.
 
 Note: this may be slow, as the ``ssh`` session needs to be negotiated for every command.
+
+.. note::
+  With OpenSSH version 9.0 (or later), the ``scp`` **protocol** has been disabled by default and
+  replaced by the ``sftp`` **protocol**. To be able to use the ``scp`` **command** with OVMS, you need
+  to re-enable the ``scp`` **protocol** with option ``-O`` on the command line::
+
+    scp -O ....
 
 A faster option is using the OVMS HTTP REST API. The following script uses ``curl`` to upload
 and execute a script:

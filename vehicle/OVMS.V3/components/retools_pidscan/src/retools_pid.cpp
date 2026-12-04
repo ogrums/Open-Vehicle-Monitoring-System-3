@@ -199,7 +199,7 @@ void scanStart(int, OvmsWriter* writer, OvmsCommand*, int argc, const char* cons
     if (start > end)
     {
         writer->printf(
-            "Error: Invalid Start PID %04x is after End PID %04x\n", start, end
+            "Error: Invalid Start PID %04lx is after End PID %04lx\n", start, end
         );
         valid = false;
     }
@@ -209,7 +209,7 @@ void scanStart(int, OvmsWriter* writer, OvmsCommand*, int argc, const char* cons
     }
     if (POLL_TYPE_HAS_8BIT_PID(polltype) && end > 0xff)
     {
-        writer->printf("Error: Poll type %x PID range is 00..ff\n");
+        writer->printf("Error: Poll type %lx PID range is 00..ff\n", polltype);
         valid = false;
     }
     if (!valid)
@@ -229,7 +229,7 @@ void scanStart(int, OvmsWriter* writer, OvmsCommand*, int argc, const char* cons
     if (valid)
     {
         s_scanner = new OvmsReToolsPidScanner(can, ecu, rxid_low, rxid_high, polltype, start, end, step, timeout);
-        writer->printf("Scan started: bus %d, ecu %x, rxid %x-%x, polltype %x, PID %x-%x (step %x), timeout %d seconds\n",
+        writer->printf("Scan started: bus %ld, ecu %lx, rxid %lx-%lx, polltype %lx, PID %lx-%lx (step %lx), timeout %d seconds\n",
                        bus, ecu, rxid_low, rxid_high, polltype, start, end, step, timeout);
     }
 }
@@ -469,9 +469,9 @@ void OvmsReToolsPidScanner::IncomingPollFrame(const CAN_frame_t* frame)
     }
 
     uint8_t frameType = frame->data.u8[0] >> 4;
-    uint8_t frameLength = frame->data.u8[0] & 0x0f;
+    uint16_t frameLength = frame->data.u8[0] & 0x0f;
     const uint8_t* data = &frame->data.u8[1];
-    uint8_t dataLength = frameLength;
+    uint16_t dataLength = frameLength;
 
     if (frame->MsgID < m_rxid_low || frame->MsgID > m_rxid_high)
     {
@@ -523,13 +523,13 @@ void OvmsReToolsPidScanner::IncomingPollFrame(const CAN_frame_t* frame)
         if (data[2] == UDS_RESP_NRC_RCRRP)
         {
             // ResponsePending: ignore, keep waiting
-            ESP_LOGD(TAG, "ResponsePending from %x[%x]:%x",
+            ESP_LOGD(TAG, "ResponsePending from %" PRIx16 "[%" PRIx32 "]:%x",
               m_id, frame->MsgID, m_currentPid);
         }
         else
         {
             // …other negative response code:
-            ESP_LOGD(TAG, "Negative response from %x[%x]:%x code %02x",
+            ESP_LOGD(TAG, "Negative response from %" PRIx16 "[%" PRIx32 "]:%x code %02" PRIx8,
               m_id, frame->MsgID, m_currentPid, data[2]);
             SendNextFrame();
         }
@@ -538,20 +538,26 @@ void OvmsReToolsPidScanner::IncomingPollFrame(const CAN_frame_t* frame)
     {
         // Success
         uint16_t responsePid;
+        const uint8_t* payload;
+        uint16_t payloadLength;
         if (POLL_TYPE_HAS_16BIT_PID(m_pollType))
         {
             responsePid = data[1] << 8 | data[2];
+            payload = &data[3];
+            payloadLength = dataLength - 3;
         }
         else
         {
             responsePid = data[1];
+            payload = &data[2];
+            payloadLength = dataLength - 2;
         }
         if (responsePid == m_currentPid)
         {
             ESP_LOGD(
                 TAG,
-                "Success response from %x[%x]:%x length %d (0x%02x 0x%02x 0x%02x 0x%02x%s)",
-                m_id, frame->MsgID, m_currentPid, frameLength - 3, data[3], data[4], data[5], data[6],
+                "Success response from %" PRIx16 "[%" PRIx32 "]:%x length %" PRId16 " (0x%02" PRIx8 " 0x%02" PRIx8 " 0x%02" PRIx8 " 0x%02" PRIx8 "%s)",
+                m_id, frame->MsgID, m_currentPid, payloadLength, payload[0], payload[1], payload[2], payload[3],
                 (frameType == 0 ? "" : " ...")
             );
             time(&m_lastResponseTime);
@@ -578,7 +584,7 @@ void OvmsReToolsPidScanner::IncomingPollFrame(const CAN_frame_t* frame)
                 }
                 std::vector<uint8_t> response;
                 response.reserve(frameLength);
-                std::copy(&data[3], &data[dataLength], std::back_inserter(response));
+                std::copy(payload, &payload[payloadLength], std::back_inserter(response));
                 OvmsMutexLock lock(&m_foundMutex);
                 m_found.push_back(std::make_tuple(frame->MsgID, responsePid, std::move(response)));
             }
@@ -586,7 +592,7 @@ void OvmsReToolsPidScanner::IncomingPollFrame(const CAN_frame_t* frame)
             {
                 OvmsMutexLock lock(&m_foundMutex);
                 m_found.push_back(std::make_tuple(frame->MsgID,
-                    responsePid, std::vector<uint8_t>(&data[3], &data[dataLength])
+                    responsePid, std::vector<uint8_t>(payload, &payload[payloadLength])
                 ));
             }
             if (m_mfRemain == 0u)

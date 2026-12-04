@@ -58,7 +58,7 @@ OvmsWebServer::OvmsWebServer()
 
   m_running = false;
   m_configured = false;
-  m_restart_countdown = 0;
+  m_shutdown_countdown = 0;
   memset(m_sessions, 0, sizeof(m_sessions));
 
 #if MG_ENABLE_FILESYSTEM
@@ -68,8 +68,11 @@ OvmsWebServer::OvmsWebServer()
 
   m_client_cnt = 0;
   m_client_mutex = xSemaphoreCreateMutex();
+  m_client_txqueuesize = 50;
   m_client_backlog = xQueueCreate(50, sizeof(WebSocketTxTodo));
   m_update_ticker = xTimerCreate("Web client update ticker", 250 / portTICK_PERIOD_MS, pdTRUE, NULL, UpdateTicker);
+
+  m_tick = 0;
 
   MyConfig.RegisterParam("http.server", "Webserver configuration", true, true);
   MyConfig.RegisterParam("http.plugin", "Webserver plugins", true, true);
@@ -108,13 +111,16 @@ OvmsWebServer::OvmsWebServer()
   // register standard administration pages:
   RegisterPage("/status", "Status", HandleStatus, PageMenu_Main, PageAuth_Cookie);
   RegisterPage("/shell", "Shell", HandleShell, PageMenu_Tools, PageAuth_Cookie);
+  RegisterPage("/metrics", "Metrics", HandleMetrics, PageMenu_Tools, PageAuth_Cookie);
   RegisterPage("/edit", "Editor", HandleEditor, PageMenu_Tools, PageAuth_Cookie);
+#ifdef WEBSRV_HAVE_SETUPWIZARD
   RegisterPage("/cfg/init", "Setup wizard", HandleCfgInit, PageMenu_None, PageAuth_Cookie);
+#endif
   RegisterPage("/cfg/password", "Password", HandleCfgPassword, PageMenu_Config, PageAuth_Cookie);
   RegisterPage("/cfg/vehicle", "Vehicle", HandleCfgVehicle, PageMenu_Config, PageAuth_Cookie);
   RegisterPage("/cfg/wifi", "Wifi", HandleCfgWifi, PageMenu_Config, PageAuth_Cookie);
-#ifdef CONFIG_OVMS_COMP_MODEM
-  RegisterPage("/cfg/modem", "Modem", HandleCfgModem, PageMenu_Config, PageAuth_Cookie);
+#ifdef CONFIG_OVMS_COMP_CELLULAR
+  RegisterPage("/cfg/cellular", "Cellular / GPS", HandleCfgModem, PageMenu_Config, PageAuth_Cookie);    
 #endif
 #ifdef CONFIG_OVMS_COMP_SERVER
 #ifdef CONFIG_OVMS_COMP_SERVER_V2
@@ -133,6 +139,7 @@ OvmsWebServer::OvmsWebServer()
   RegisterPage("/cfg/autostart", "Autostart", HandleCfgAutoInit, PageMenu_Config, PageAuth_Cookie);
 #ifdef CONFIG_OVMS_COMP_OTA
   RegisterPage("/cfg/firmware", "Firmware", HandleCfgFirmware, PageMenu_Config, PageAuth_Cookie);
+  RegisterPage("/cfg/partitioning", "Partitioning", HandleCfgPartitioning, PageMenu_Config, PageAuth_Cookie);
 #endif
   RegisterPage("/cfg/logging", "Logging", HandleCfgLogging, PageMenu_Config, PageAuth_Cookie);
   RegisterPage("/cfg/locations", "Locations", HandleCfgLocations, PageMenu_Config, PageAuth_Cookie);
@@ -155,7 +162,14 @@ void OvmsWebServer::NetManInit(std::string event, void* data)
     ConfigChanged("config.mounted", NULL);
   }
 
+  auto mglock = MongooseLock();
   struct mg_mgr* mgr = MyNetManager.GetMongooseMgr();
+  if (!mgr)
+    {
+    ESP_LOGE(TAG, "Network manager is not available");
+    m_running = false;
+    return;
+    }
 
   char *error_string;
   struct mg_bind_opts bind_opts = {};
@@ -172,6 +186,7 @@ void OvmsWebServer::NetManInit(std::string event, void* data)
     mg_set_timer(nc, mg_time() + SESSION_CHECK_INTERVAL);
   }
 
+#ifdef CONFIG_MG_ENABLE_SSL
   // bind https:
   if (path_exists("/store/tls/webserver.crt") && path_exists("/store/tls/webserver.key")) {
     ESP_LOGI(TAG, "Binding to port 443 (https)");
@@ -184,6 +199,7 @@ void OvmsWebServer::NetManInit(std::string event, void* data)
       mg_set_protocol_http_websocket(nc);
     }
   }
+#endif // CONFIG_MG_ENABLE_SSL
 }
 
 void OvmsWebServer::NetManStop(std::string event, void* data)
@@ -204,14 +220,16 @@ void OvmsWebServer::ConfigChanged(std::string event, void* data)
   OvmsConfigParam* param = (OvmsConfigParam*) data;
   ESP_LOGD(TAG, "ConfigChanged: %s %s", event.c_str(), param ? param->GetName().c_str() : "");
 
+#ifdef WEBSRV_HAVE_SETUPWIZARD
   if (event == "config.mounted") {
     CfgInitStartup();
   }
+#endif
 
-#if MG_ENABLE_FILESYSTEM
   if (!param || param->GetName() == "http.server") {
     // Instances:
     //    Name                Default                 Function
+    //    ws.txqueuesize      50                      Size of WebSocket TX job queue (metrics, events, logs, …)
     //    enable.files        yes                     Enable file serving from docroot
     //    enable.dirlist      yes                     Enable directory listings
     //    docroot             /sd                     File server document root
@@ -219,6 +237,10 @@ void OvmsWebServer::ConfigChanged(std::string event, void* data)
     //    auth.file           .htpasswd               Per directory auth file (Note: no inheritance from parent dir!)
     //    auth.global         yes                     Use global auth for files (user "admin", module password)
 
+    m_client_txqueuesize =
+      MyConfig.GetParamValueInt("http.server", "ws.txqueuesize", 50);
+
+#if MG_ENABLE_FILESYSTEM
     if (m_file_opts.document_root)
       free((void*)m_file_opts.document_root);
     if (m_file_opts.auth_domain)
@@ -239,8 +261,10 @@ void OvmsWebServer::ConfigChanged(std::string event, void* data)
       strdup(MyConfig.GetParamValue("http.server", "auth.file", ".htpasswd").c_str());
     m_file_opts.global_auth_file =
       MyConfig.GetParamValueBool("http.server", "auth.global", true) ? OVMS_GLOBAL_AUTH_FILE : NULL;
+#endif //MG_ENABLE_FILESYSTEM
   }
 
+#if MG_ENABLE_FILESYSTEM
   if (!param || param->GetName() == "password") {
     UpdateGlobalAuthFile();
   }
@@ -406,6 +430,7 @@ void PagePluginContent::LoadContent()
 
 void OvmsWebServer::RegisterPlugins()
 {
+  auto lock = MyConfig.Lock();
   OvmsConfigParam* cp = MyConfig.CachedParam("http.plugin");
   if (!cp)
     return;
@@ -569,6 +594,38 @@ void OvmsWebServer::EventHandler(mg_connection *nc, int ev, void *p)
       }
       break;
 
+#if MG_ENABLE_HTTP_STREAMING_MULTIPART && defined(CONFIG_OVMS_COMP_OTA)
+    case MG_EV_HTTP_MULTIPART_REQUEST:      // start of a streamed multipart upload
+      {
+        // No handler attached yet: dispatch by URI & re-check auth here, because
+        // multipart requests never pass through FindPage()/PageEntry::Serve().
+        struct http_message *hm = (struct http_message *) p;
+        std::string uri(hm->uri.p, hm->uri.len);
+        if (uri == "/api/firmware/upload") {
+          if (!MyWebServer.AuthorizeMultipart(hm)) {
+            ESP_LOGW(TAG, "Firmware upload: unauthorized");
+            mg_http_send_error(nc, 401, "Unauthorized");
+            nc->flags |= MG_F_SEND_AND_CLOSE;
+          }
+          else {
+            // The client passes the image size as ?size=<bytes> so the OTA layer
+            // erases only what's needed (faster start) instead of the whole partition:
+            size_t size = 0;
+            char sizebuf[24];
+            if (mg_get_http_var(&hm->query_string, "size", sizebuf, sizeof(sizebuf)) > 0)
+              size = (size_t) strtoul(sizebuf, NULL, 10);
+            ESP_LOGI(TAG, "Firmware upload: authorized, receiving image (size=%u)", (unsigned) size);
+            new HttpFirmwareUpload(nc, size);   // attaches itself to nc->user_data
+          }
+        }
+        else {
+          mg_http_send_error(nc, 404, "Not found");
+          nc->flags |= MG_F_SEND_AND_CLOSE;
+        }
+      }
+      break;
+#endif // MG_ENABLE_HTTP_STREAMING_MULTIPART && defined(CONFIG_OVMS_COMP_OTA)
+
     case MG_EV_CLOSE:                       // connection has been closed
       {
         if (handler) {
@@ -599,6 +656,7 @@ void OvmsWebServer::EventHandler(mg_connection *nc, int ev, void *p)
  */
 void PageEntry::Serve(PageContext_t& c)
 {
+  // Mongoose event handler context, MongooseLock not needed
   // check auth:
   if
 #if MG_ENABLE_FILESYSTEM
@@ -716,8 +774,15 @@ void MgHandler::RequestPoll()
     // we're in the NetManTask, can send directly:
     HandleEvent(MG_EV_POLL, NULL);
   } else {
+    auto mglock = MongooseLock();
+    struct mg_mgr* mgr = MyNetManager.GetMongooseMgr();
+    if (!mgr)
+      {
+      ESP_LOGE(TAG, "Network manager is not available");
+      return;
+      }
     MgHandler* origin = this;
-    mg_broadcast(MyNetManager.GetMongooseMgr(), HandlePoll, &origin, sizeof(origin));
+    mg_broadcast(mgr, HandlePoll, &origin, sizeof(origin));
   }
 #endif // MG_ENABLE_BROADCAST && WEBSRV_USE_MG_BROADCAST
 }
@@ -792,58 +857,6 @@ int HttpDataSender::HandleEvent(int ev, void* p)
           m_nc->flags |= MG_F_SEND_AND_CLOSE;
         mg_send_http_chunk(m_nc, "", 0);
         ESP_EARLY_LOGV(TAG, "HttpDataSender[%p]: done", m_nc);
-        delete this;
-      }
-    }
-    break;
-
-    default:
-      break;
-  }
-
-  return ev;
-}
-
-
-/**
- * HttpStringSender: chunked transfer of a memory region (needs to be const during xfer)
- */
-HttpStringSender::HttpStringSender(mg_connection* nc, std::string* msg, bool keepalive /*=true*/)
-  : MgHandler(nc)
-{
-  m_msg = msg;
-  m_sent = 0;
-  m_keepalive = keepalive;
-  ESP_EARLY_LOGV(TAG, "HttpStringSender[%p]: init msg=%p, %d bytes", nc, m_msg, m_msg->size());
-}
-
-HttpStringSender::~HttpStringSender()
-{
-  if (m_sent < m_msg->size()) {
-    ESP_EARLY_LOGV(TAG, "HttpStringSender[%p]: abort msg=%p, %d bytes sent", m_nc, m_msg, m_sent);
-  }
-  delete m_msg;
-}
-
-int HttpStringSender::HandleEvent(int ev, void* p)
-{
-  switch (ev)
-  {
-    case MG_EV_SEND:          // last transmission has finished
-    {
-      if (m_sent < m_msg->size()) {
-        // send next chunk:
-        size_t len = MIN(m_msg->size() - m_sent, XFER_CHUNK_SIZE);
-        mg_send_http_chunk(m_nc, (const char*) m_msg->data() + m_sent, len);
-        m_sent += len;
-        ESP_EARLY_LOGV(TAG, "HttpStringSender[%p] msg=%p sent %d/%d", m_nc, m_msg, m_sent, m_msg->size());
-      }
-      else {
-        // done:
-        if (!m_keepalive)
-          m_nc->flags |= MG_F_SEND_AND_CLOSE;
-        mg_send_http_chunk(m_nc, "", 0);
-        ESP_EARLY_LOGV(TAG, "HttpStringSender[%p]: done msg=%p, %d bytes sent", m_nc, m_msg, m_sent);
         delete this;
       }
     }
@@ -1079,4 +1092,106 @@ void OvmsWebServer::HandleLogout(PageEntry_t& p, PageContext_t& c)
   c.print(
     "<script>loggedin = false; $(\"#menu\").load(\"/menu\"); loaduri(\"#main\", \"get\", \"/home\", {})</script>");
   c.done();
+}
+
+// Dash Gauge implementations.
+//
+
+dash_gauge_t::dash_gauge_t(const char *titlePrefix, metric_unit_t defUnit, metric_group_t group)
+{
+  has_tick = false;
+  title_prefix = titlePrefix ? titlePrefix : "";
+  if (group == GrpNone)
+    group = GetMetricGroup(defUnit);
+  if (group == GrpOther)
+    user_unit = defUnit;
+  else
+    user_unit = MyUnitConfig.GetUserUnit(group, defUnit);
+  base_unit = defUnit;
+}
+float dash_gauge_t::UntConvert( float inValue ) const
+{
+  return UnitConvert(base_unit, user_unit, inValue);
+}
+float dash_gauge_t::UntConvert( float inValue, float roundValue ) const
+{
+  if (base_unit == user_unit)
+    return inValue;
+  return truncf(UnitConvert(base_unit, user_unit, inValue) / roundValue) * roundValue;
+}
+
+void dash_gauge_t::SetMinMax( float minValue, float maxValue)
+{
+  min_value = UntConvert(minValue);
+  float temp_max = UntConvert(maxValue);
+  if (min_value < temp_max)
+    max_value = temp_max;
+  else {
+    max_value = min_value;
+    min_value = temp_max;
+  }
+}
+
+void dash_gauge_t::SetMinMax( float minValue, float maxValue, float roundValue)
+{
+  min_value = UntConvert(minValue, roundValue);
+  float temp_max = UntConvert(maxValue, roundValue);
+  if (min_value < temp_max)
+    max_value = temp_max;
+  else {
+    max_value = min_value;
+    min_value = temp_max;
+  }
+}
+void dash_gauge_t::SetTick( float tickValue)
+{
+  tick_value = UntConvert(tickValue);
+  has_tick =true;
+}
+void dash_gauge_t::SetTick( float tickValue, float roundValue)
+{
+  tick_value = UntConvert(tickValue);
+  has_tick = true;
+}
+void dash_gauge_t::DoAddBand( const std::string &colour, float minValue, float maxValue, bool round, float roundValue)
+{
+  dash_plot_band_t new_band;
+  new_band.colour = colour;
+  new_band.min_value = round ? UntConvert(minValue,roundValue) : UntConvert(minValue);
+  float temp_max = round ? UntConvert(maxValue, roundValue) : UntConvert(maxValue);
+  if (new_band.min_value <= temp_max) {
+    new_band.max_value = temp_max;
+    bands.insert(bands.end(), new_band);
+  } else
+  {
+    new_band.max_value = new_band.min_value;
+    new_band.min_value = temp_max;
+    bands.insert(bands.begin(), new_band);
+  }
+}
+
+std::ostream &dash_gauge_t::Output(std::ostream &ostream) const
+{
+  ostream <<
+    "{"
+    "title: { text: '"<< title_prefix <<  PageContext::encode_html(OvmsMetricUnitLabel(user_unit)) << "' },";
+  if (min_value < max_value) {
+    ostream <<
+      "min: " << min_value << ", max: " << max_value << ",";
+  }
+  if (has_tick)
+    ostream << "tickInterval: " << tick_value << ",";
+
+  ostream << "plotBands: [";
+  bool first = true;
+  for (auto iter = bands.begin() ; iter != bands.end(); ++iter) {
+    if (first)
+      first = false;
+    else
+      ostream << ",";
+    ostream <<
+      "{ from: " << iter->min_value << ", to: " << iter->max_value << ", className: '" << iter->colour <<"-band' }";
+  }
+  ostream << "]}";
+  return ostream;
 }

@@ -31,6 +31,7 @@
 #include "canlog.h"
 #include "ovms_netmanager.h"
 #include "ovms_mutex.h"
+#include "ovms_semaphore.h"
 
 class canlog_tcpclient : public canlog
   {
@@ -41,22 +42,14 @@ class canlog_tcpclient : public canlog
   public:
     virtual bool Open();
     virtual void Close();
-    virtual bool IsOpen();
     virtual std::string GetInfo();
-
-  public:
-    virtual void OutputMsg(CAN_log_message_t& msg);
 
   public:
     void MongooseHandler(struct mg_connection *nc, int ev, void *p);
 
   public:
-    OvmsMutex m_mgmutex;
-    struct mg_connection *m_mgconn;
-    bool m_isopen;
-
-  public:
     std::string         m_path;
+    OvmsSemaphore       m_connecting;
   };
 
 #endif // __CANLOG_TCP_CLIENT_H__

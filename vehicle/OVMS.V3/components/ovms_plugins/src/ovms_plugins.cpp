@@ -36,18 +36,24 @@ static const char *TAG = "pluginstore";
 #include <sys/stat.h>
 #include <string>
 #include <string.h>
+#include "esp_idf_version.h"
+#if ESP_IDF_VERSION_MAJOR < 4
 #include "strverscmp.h"
+#endif
 #include "ovms_plugins.h"
 #include "ovms_command.h"
 #include "ovms_config.h"
 #include "ovms_http.h"
 #include "ovms_buffer.h"
 #include "ovms_netmanager.h"
+#ifdef CONFIG_OVMS_SC_JAVASCRIPT_DUKTAPE
 #include "ovms_duktape.h"
+#endif
 
 #ifdef CONFIG_OVMS_COMP_WEBSERVER
 #include "ovms_webserver.h"
 #endif // #ifdef CONFIG_OVMS_COMP_WEBSERVER
+#include "ovms_vfs.h"
 
 OvmsPluginStore MyPluginStore __attribute__ ((init_priority (7100)));
 
@@ -58,7 +64,14 @@ void repo_list(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc, co
 
 void repo_install(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc, const char* const* argv)
   {
-  MyPluginStore.RepoInstall(writer,std::string(argv[0]),std::string(argv[0]));
+  MyPluginStore.RepoInstall(writer,std::string(argv[0]),std::string(argv[1]));
+  }
+
+static int repo_install_validate(OvmsWriter* writer, OvmsCommand* cmd, int argc, const char* const* argv, bool complete)
+  {
+  if (argc == 2)
+    return vfs_expand(writer, argv[argc-1], complete, true, false) ? argc : -1;
+  return -1;
   }
 
 void repo_remove(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc, const char* const* argv)
@@ -133,7 +146,7 @@ OvmsPluginStore::OvmsPluginStore()
 
   OvmsCommand* cmd_repo = cmd_plugin->RegisterCommand("repo","PLUGIN Repositories", repo_list, "", 0, 0);
   cmd_repo->RegisterCommand("list","List repositories",repo_list,"",0,0);
-  cmd_repo->RegisterCommand("install","Install a repository",repo_install,"<repo> <path>",2,2);
+  cmd_repo->RegisterCommand("install","Install a repository",repo_install,"<repo> <path>",2,2,true, repo_install_validate);
   cmd_repo->RegisterCommand("remove","Remove a repository",repo_remove,"<repo>",1,1);
   cmd_repo->RegisterCommand("refresh","Refresh repository metadata",repo_refresh,"",0,0);
 
@@ -207,6 +220,7 @@ void OvmsPluginStore::RepoInstall(OvmsWriter* writer, std::string name, std::str
   if (r->UpdateRepo())
     {
     writer->printf("Installed repository: %s\n", name.c_str());
+    MyConfig.SetParamValue("plugin.repos",name.c_str(),path.c_str());
     }
   else
     {
@@ -225,6 +239,7 @@ void OvmsPluginStore::RepoRemove(OvmsWriter* writer, std::string name)
 
   delete search->second;
   m_repos.erase(search);
+  MyConfig.DeleteInstance("plugin.repos", name.c_str());
 
   writer->printf("Removed repository: %s\n", name.c_str());
   }
@@ -249,7 +264,7 @@ void OvmsPluginStore::PluginList(OvmsWriter* writer)
   for (auto it = m_plugins.begin(); it != m_plugins.end(); ++it)
     {
     OvmsPlugin *p = it->second;
-    printf("%-20.20s %-16.16s %-10.10s %s\n",
+    writer->printf("%-20.20s %-16.16s %-10.10s %s\n",
       p->m_name.c_str(),
       p->m_repo.c_str(),
       p->m_version.c_str(),
@@ -307,6 +322,7 @@ void OvmsPluginStore::PluginRemove(OvmsWriter* writer, std::string plugin)
 
 void OvmsPluginStore::PluginEnable(OvmsWriter* writer, std::string plugin)
   {
+  auto lock = MyConfig.Lock();
   if (MyConfig.IsDefined("plugin.disabled", plugin))
     {
     std::string version = MyConfig.GetParamValue("plugin.disabled", plugin);
@@ -322,6 +338,7 @@ void OvmsPluginStore::PluginEnable(OvmsWriter* writer, std::string plugin)
 
 void OvmsPluginStore::PluginDisable(OvmsWriter* writer, std::string plugin)
   {
+  auto lock = MyConfig.Lock();
   if (MyConfig.IsDefined("plugin.enabled", plugin))
     {
     std::string version = MyConfig.GetParamValue("plugin.enabled", plugin);
@@ -399,8 +416,8 @@ void OvmsPluginStore::PluginUpdateAll(OvmsWriter* writer)
 
 bool OvmsPluginStore::LoadRepoPlugins()
   {
-  const ConfigParamMap *cpm = MyConfig.GetParamMap("plugin.repos");
-  if (cpm->size() == 0)
+  const ConfigParamMap cpm = MyConfig.GetParamMap("plugin.repos");
+  if (cpm.size() == 0)
     {
     // Configure the default repo
     MyConfig.SetParamValue("plugin.repos","openvehicles","http://api.openvehicles.com/plugins");
@@ -409,7 +426,7 @@ bool OvmsPluginStore::LoadRepoPlugins()
   if (m_repos.size() == 0)
     {
     // Load the repos from config
-    for (auto it = cpm->begin(); it != cpm->end(); ++it)
+    for (auto it = cpm.begin(); it != cpm.end(); ++it)
       {
       OvmsRepository* r = new OvmsRepository(it->first, it->second);
       m_repos[it->first] = r;
@@ -457,11 +474,11 @@ OvmsPlugin* OvmsPluginStore::FindPlugin(std::string plugin)
 
 void OvmsPluginStore::LoadEnabledModules(plugin_element_type_t type)
   {
-  const ConfigParamMap* enabled = MyConfig.GetParamMap("plugin.enabled");
-  if (enabled != NULL)
+  const ConfigParamMap enabled = MyConfig.GetParamMap("plugin.enabled");
+  if (enabled.size() > 0)
     {
     ESP_LOGI(TAG, "Loading enabled plugins (%d)",type);
-    for (auto it=enabled->begin(); it!=enabled->end(); ++it)
+    for (auto it=enabled.begin(); it!=enabled.end(); ++it)
       {
       std::string path("/store/plugins/");
       path.append(it->first);
@@ -500,6 +517,7 @@ void OvmsPluginStore::LoadEnabledModules(plugin_element_type_t type)
             {
             if ((type==EL_MODULE) && (e->m_type == EL_MODULE))
               {
+#ifdef CONFIG_OVMS_SC_JAVASCRIPT_DUKTAPE
               // Load an enabled script module
               const char* filename = "LoadEnabledModules";
               duk_context* ctx = MyDuktape.DukTapeContext();
@@ -523,6 +541,7 @@ void OvmsPluginStore::LoadEnabledModules(plugin_element_type_t type)
                 }
               duk_pop(ctx);
               ESP_LOGI(TAG,"  Load %s script %s", p.m_name.c_str(), e->m_path.c_str());
+#endif
               }
             #ifdef CONFIG_OVMS_COMP_WEBSERVER
             else if ((type==EL_WEB_PAGE) && (e->m_type == EL_WEB_PAGE))
@@ -918,13 +937,12 @@ bool OvmsPlugin::Download()
     url.append("/");
     url.append(p->m_path);
 
-    OvmsSyncHttpClient http;
+    OvmsHttpClient http;
     if (!http.Request(url))
       {
-      ESP_LOGE(TAG, "Element %s: HTTP request failed: %s",p->m_path.c_str(), http.GetError().c_str());
+      ESP_LOGE(TAG, "Element %s: HTTP request failed",p->m_path.c_str());
       return false;
       }
-
     std::string body = http.GetBodyAsString();
 
     std::string dest(pluginpath);
@@ -949,6 +967,8 @@ bool OvmsPlugin::Download()
 
 bool OvmsPlugin::Enable()
   {
+  auto lock = MyConfig.Lock();
+
   if (MyConfig.IsDefined("plugin.disabled", m_name))
     {
     MyConfig.DeleteInstance("plugin.disabled", m_name);
@@ -961,6 +981,8 @@ bool OvmsPlugin::Enable()
 
 bool OvmsPlugin::Disable()
   {
+  auto lock = MyConfig.Lock();
+
   if (MyConfig.IsDefined("plugin.enabled", m_name))
     {
     MyConfig.DeleteInstance("plugin.enabled", m_name);
@@ -973,6 +995,7 @@ bool OvmsPlugin::Disable()
 
 std::string OvmsPlugin::InstalledVersion()
   {
+  auto lock = MyConfig.Lock();
   std::string version;
   if (MyConfig.IsDefined("plugin.enabled", m_name))
     {
@@ -1014,20 +1037,19 @@ bool OvmsRepository::UpdateRepo()
   std::string url = m_path;
   url.append("/plugins.rev");
 
-  OvmsSyncHttpClient http;
+  OvmsHttpClient http;
   if (!http.Request(url))
     {
-    ESP_LOGE(TAG, "Repo %s: HTTP request failed: %s",m_name.c_str(), http.GetError().c_str());
+    ESP_LOGE(TAG, "Repo %s: HTTP request failed",m_name.c_str());
     return false;
     }
-  OvmsBuffer *result = http.GetBodyAsBuffer();
-  if (!result->HasLine())
+  if (!http.IsOpen() || (http.ResponseCode() != 200) || !http.BodyHasLine())
     {
     ESP_LOGE(TAG, "Repo %s:  HTTP response invalid",m_name.c_str());
     return false;
     }
 
-  std::string version = result->ReadLine();
+  std::string version = http.BodyReadLine();
 
   if (version.compare(m_version) == 0)
     {
@@ -1041,7 +1063,7 @@ bool OvmsRepository::UpdateRepo()
   http.Reset();
   if (!http.Request(url))
     {
-    ESP_LOGE(TAG, "Repo %s: HTTP request failed: %s",m_name.c_str(),http.GetError().c_str());
+    ESP_LOGE(TAG, "Repo %s: HTTP request failed",m_name.c_str());
     return false;
     }
 

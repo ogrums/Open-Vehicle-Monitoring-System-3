@@ -32,10 +32,11 @@
 
 #include "libtelnet.h"
 #include "ovms_console.h"
+#include "mongoose_client.h"
 
 struct mg_connection;
 
-class OvmsTelnet
+class OvmsTelnet : public MongooseClient, public ConsoleReaper
   {
   public:
     OvmsTelnet();
@@ -49,7 +50,7 @@ class OvmsTelnet
     bool m_running;
   };
 
-class ConsoleTelnet : public OvmsConsole
+class ConsoleTelnet : public OvmsConsole, public MongooseClient
   {
   public:
     ConsoleTelnet(struct mg_connection* nc);
@@ -64,7 +65,7 @@ class ConsoleTelnet : public OvmsConsole
     void Receive();
     void Exit();
     int puts(const char* s);
-    int printf(const char* fmt, ...);
+    int printf(const char* fmt, ...) __attribute__ ((format (printf, 2, 3)));
     ssize_t write(const void *buf, size_t nbyte);
 
   protected:

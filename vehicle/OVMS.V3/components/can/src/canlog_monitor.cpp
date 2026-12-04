@@ -35,7 +35,7 @@ void can_log_monitor_start(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, 
   std::string format(cmd->GetName());
   canlog_monitor* logger = new canlog_monitor(format);
   logger->Open();
-  MyCan.AddLogger(logger, argc, argv);
+  MyCan.AddLogger(logger, argc, argv, writer);
 
   writer->printf("CAN logging to MONITOR active: %s\n", logger->GetInfo().c_str());
   writer->puts("Note: info logging is at debug log level, frame logging is at verbose, and errors as usual");
@@ -64,49 +64,34 @@ OvmsCanLogMonitorInit::OvmsCanLogMonitorInit()
         MyCanFormatFactory.RegisterCommandSet(start, "Start CAN logging to MONITOR",
           can_log_monitor_start,
           "[filter1] ... [filterN]\n"
-          "Filter: <bus> | <id>[-<id>] | <bus>:<id>[-<id>]\n"
+          "Filter: <bus> | <id>[-[<id>]] | <bus>:<id>[-[<id>]]\n"
           "Example: 2:2a0-37f",
-          0, 9);
+          0, _COMMAND_TOKEN_NMB);
         }
       }
     }
   }
 
-canlog_monitor::canlog_monitor(std::string format)
-  : canlog("monitor", format)
+
+canlog_monitor_conn::canlog_monitor_conn(canlog* logger, std::string format, canformat::canformat_serve_mode_t mode)
+  : canlogconnection(logger, format, mode)
   {
   }
 
-canlog_monitor::~canlog_monitor()
+canlog_monitor_conn::~canlog_monitor_conn()
   {
   }
 
-bool canlog_monitor::Open()
+void canlog_monitor_conn::OutputMsg(CAN_log_message_t& msg, std::string &result)
   {
-  ESP_LOGI(TAG, "Now logging CAN messages to monitor");
+  m_msgcount++;
 
-  std::string header = m_formatter->getheader();
-  if (header.length()>0)
-    { ESP_LOGD(TAG,"%s",header.c_str()); }
+  if ((m_filters != NULL) && (! m_filters->IsFiltered(&msg.frame)))
+    {
+    m_filtercount++;
+    return;
+    }
 
-  return true;
-  }
-
-void canlog_monitor::Close()
-  {
-  ESP_LOGI(TAG, "Closed monitor log: %s", GetStats().c_str());
-  }
-
-bool canlog_monitor::IsOpen()
-  {
-  return true;
-  }
-
-void canlog_monitor::OutputMsg(CAN_log_message_t& msg)
-  {
-  if (m_formatter == NULL) return;
-
-  std::string result = m_formatter->get(&msg);
   if (result.length()>0)
     {
     switch (msg.type)
@@ -124,10 +109,51 @@ void canlog_monitor::OutputMsg(CAN_log_message_t& msg)
       case CAN_LogInfo_Comment:
       case CAN_LogInfo_Config:
       case CAN_LogInfo_Event:
+      case CAN_LogInfo_Metric:
         ESP_LOGD(TAG,"%s",result.c_str());
         break;
       default:
         break;
       }
     }
+  }
+
+
+canlog_monitor::canlog_monitor(std::string format)
+  : canlog("monitor", format)
+  {
+  }
+
+canlog_monitor::~canlog_monitor()
+  {
+  }
+
+bool canlog_monitor::Open()
+  {
+  ESP_LOGI(TAG, "Now logging CAN messages to monitor");
+
+  OvmsRecMutexLock lock(&m_cmmutex);
+  canlog_monitor_conn* clc = new canlog_monitor_conn(this, m_format, m_mode);
+  clc->m_peer = std::string("MONITOR");
+  m_connmap[NULL] = clc;
+  m_isopen = true;
+
+  std::string header = m_formatter->getheader();
+  if (header.length()>0)
+    { ESP_LOGD(TAG,"%s",header.c_str()); }
+
+  return true;
+  }
+
+void canlog_monitor::Close()
+  {
+  ESP_LOGI(TAG, "Closed monitor log: %s", GetStats().c_str());
+
+  OvmsRecMutexLock lock(&m_cmmutex);
+  for (conn_map_t::iterator it=m_connmap.begin(); it!=m_connmap.end(); ++it)
+    {
+    delete it->second;
+    }
+  m_connmap.clear();
+  m_isopen = false;
   }

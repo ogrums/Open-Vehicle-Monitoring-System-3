@@ -34,7 +34,6 @@
 #define __VEHICLE_EUP_OBD_H__
 
 #include "vehicle.h"
-#include "ovms_webserver.h"
 #include "poll_reply_helper.h"
 
 using namespace std;
@@ -55,7 +54,9 @@ using namespace std;
 #define VWUP_ELD_TX                     0x7E6   // ECU 51 electric drive                  [DRV,CHG]
 #define VWUP_ELD_RX                     0x7EE
 #define VWUP_INF_TX                     0x773   // ECU 5F information electronics         [DRV]
-#define VWUP_INF_RX                     0x77B
+#define VWUP_INF_RX                     0x7DD
+#define VWUP_IMMO_TX                    0x711   // ECU 25 Immobilizer unit                [DRV]
+#define VWUP_IMMO_RX                    0x77B
 #define VWUP_BAT_MGMT_TX                0x7E5   // ECU 8C hybrid battery management       [DRV,CHG]
 #define VWUP_BAT_MGMT_RX                0x7ED
 #define VWUP_BRKSENS_TX                 0x762   // ECU AD sensors for braking system      [DRV]
@@ -75,6 +76,7 @@ using namespace std;
 #define VWUP_STEER                      VWUP_STEER_TX,    VWUP_STEER_RX               //  [DRV,CHG]
 #define VWUP_ELD                        VWUP_ELD_TX,      VWUP_ELD_RX                 //  [DRV,CHG]
 #define VWUP_INF                        VWUP_INF_TX,      VWUP_INF_RX                 //  [DRV]
+#define VWUP_IMMO                       VWUP_IMMO_TX,     VWUP_IMMO_RX                //  [DRV]
 #define VWUP_BAT_MGMT                   VWUP_BAT_MGMT_TX, VWUP_BAT_MGMT_RX            //  [DRV,CHG]
 #define VWUP_BRKSENS                    VWUP_BRKSENS_TX,  VWUP_BRKSENS_RX             //  [DRV]
 #define VWUP_CHG                        VWUP_CHG_TX,      VWUP_CHG_RX                 //  [DRV,CHG]
@@ -92,6 +94,9 @@ using namespace std;
 //
 // PIDs of ECUs
 //
+#define VWUP_MOT_ELEC_STATE             0x14D9    // 1/2=booting, 3=ready, 4=ignition on, 7=switched off
+#define VWUP_MOT_ELEC_GEAR              0x14CB    // Gen2 only: -1=reverse, 0=neutral, 1=forward
+#define VWUP_MOT_ELEC_DRIVEMODE         0x1616    // 1=STD, 2=ECO, 3=ECO+
 #define VWUP_MOT_ELEC_SOC_NORM          0x1164
 #define VWUP_MOT_ELEC_SOC_ABS           0xF45B
 #define VWUP_MOT_ELEC_TEMP_AMB          0xF446    // Ambient temperature
@@ -106,6 +111,7 @@ using namespace std;
 #define VWUP_MOT_ELEC_VIN               0xF802    // Vehicle Identification Number
 #define VWUP_MOT_ELEC_SPEED             0xF40D    // Speed [kph]
 #define VWUP_MOT_ELEC_POWER_MOT         0x147E    // Inverter output / motor input power level [kW]
+#define VWUP_MOT_ELEC_ACCEL             0x12B0    // Acceleration/deceleration [m/s²]
 
 #define VWUP_BRK_TPMS                   0x1821
 
@@ -142,6 +148,7 @@ using namespace std;
 #define VWUP_BAT_MGMT_U                 0x1E3B
 #define VWUP_BAT_MGMT_I                 0x1E3D
 #define VWUP_BAT_MGMT_SOC_ABS           0x028C
+#define VWUP_BAT_MGMT_ODOMETER          0x02BD
 #define VWUP_BAT_MGMT_ENERGY_COUNTERS   0x1E32
 #define VWUP_BAT_MGMT_CELL_MAX          0x1E33    // max battery voltage
 #define VWUP_BAT_MGMT_CELL_MIN          0x1E34    // min battery voltage
@@ -153,9 +160,15 @@ using namespace std;
 #define VWUP_BAT_MGMT_CELL_TBASE        0x1EAE    // cell temperature base address
 #define VWUP_BAT_MGMT_CELL_TLAST        0x1EBD    // cell temperature last address
 #define VWUP_BAT_MGMT_CELL_T17          0x7425    // cell temperature for module #17 (gen1)
+#define VWUP_BAT_MGMT_HIST18            0x74CF    // "hist. data 18": total AC, CCS & regen Ah charged
+#define VWUP_BAT_MGMT_SOH_CAC           0x74CB    // Ah of HV battery and all cells
+#define VWUP_BAT_MGMT_SOH_HIST          0x74CC    // Ah history of each HV battery cell
+#define VWUP_BAT_MGMT_HIST01            0x74BE    // standing times full/empty
+#define VWUP_BAT_MGMT_HIST19            0x74D0    // total standing time, total AC/DC charging time
 
 #define VWUP_BRKSENS_TEMP               0x1024    // sensor temperature
 
+#define VWUP_CHG_HEATER_I               0x150B    // heater, A/C, DC/DC current
 #define VWUP_CHG_POWER_EFF              0x15D6
 #define VWUP_CHG_POWER_LOSS             0x15E1
 #define VWUP_CHG_TEMP_BRD               0x15D8    // temperature battery charger system board
@@ -163,6 +176,8 @@ using namespace std;
 #define VWUP_CHG_TEMP_DCDCCOIL          0x15DA    // temperature battery charger DCDC coil
 #define VWUP_CHG_TEMP_COOLER            0x15E2    // charger coolant temperature
 #define VWUP_CHG_TEMP_DCDCPL            0x15EC    // temperature DCDC powerline
+#define VWUP_CHG_SOCKET                 0x1DDA    // socket status & temperatures
+#define VWUP_CHG_SOCK_STATS             0x1DE8    // socket insertions & lockings
 #define VWUP1_CHG_AC_U                  0x1DA9
 #define VWUP1_CHG_AC_I                  0x1DA8
 #define VWUP1_CHG_DC_U                  0x1DA7
