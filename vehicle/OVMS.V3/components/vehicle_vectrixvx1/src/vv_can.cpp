@@ -375,199 +375,89 @@ void OvmsVehicleVectrixVX1::IncomingFrameCan2(CAN_frame_t *p_frame) {
 
   uint8_t *can_databuffer = p_frame->data.u8;
 
-  switch (p_frame->MsgID) {
+  // JK BMS JK-DZ08-BxA24S (x = 1, 2, 3 A equalizer), CAN addresses 0x001..0x00F.
+  // Two BMS are fitted: 0x001 (cells 1..20) and 0x002 (cells 21..37).
+  //
+  // Response to request 0xFF (len 1 byte) sent to the BMS address,
+  // answered on the same address:
+  // Frame 1 : 0x01, Byte#1#2 (Temp °C), Byte#3#4 (*10mv TotalVoltage), Byte#5#6 (AverageVoltageCell), Byte#7 identify quantity
+  // Frame 2 : 0x02, Highest cell, Lowest Cell, Balance with report, Byte#3#4, largest volt diff mV, Byte#6#7 equalizer current mA
+  // Frame 3 : 0x03, Byte#1#2 Trigger Diff voltage mV, Byte#3#4 max balance current mA, Balanced switch, Nb of cells, Byte#7 nothing
+  // Frame 4 : 0x04, cell Number, byte#2#3 cell voltage N mV, byte#4#5 cell voltage N+1 mV, byte#6#7 cell voltage N+2 mV
+  // Notes :Equalization and alarm bytes "Balance with report"
+  //  BIT0 means equalized battery (0) Stanby / (1) charging cell
+  //  BIT1 means equalized battery (0) Stanby / (1) discharge cell
+  //  BIT4 Number of units set (0) match correctly / (1) don't match
+  //  BIT5 Wire Resistance is (0) normal / (1) Bad
+  // Identify quantity is number of cell check by BMS, number of cells is the numer put in setting
+  // The Cell Number N is the number of the firt cell voltage in the frame (0 based)
+  // Balanced Switch : 0x01 = On / 0x00 = Off
 
-  //case 0x002: // Adresse BMS 0x002
-  //case 0x001: // Adresse from 0x001 to 0x00F BMS JK-DZ08-BxA24S (x = 1, 2, 3 A equalizer)
-  default:
-   {
-    // Response from request 0x001 : 0xFF (Len 1 byte)
-    //
-    // Adresse sames as above 0x001
-    // Frame 1 : 0x01, Byte#1#2 (Temp °C), Byte#3#4 (*10mv TotalVoltage), Byte#5#6 (AverageVoltageCell), Byte#7 identify quantity
-    // Frame 2 : 0x02, Highest cell, Lowest Cell, Balance with report, Byte#3#4, largest volt diff mV, Byte#6#7 equalizer current mA
-    // Frame 3 : 0x03, Byte#1#2 Trigger Diff voltage mV, Byte#3#4 max balance current mA, Balanced switch, Nb of cells, Byte#7 nothing
-    // Frame 4 : 0x04, cell Number, byte#2#3 cell voltage N mV, byte#4#5 cell voltage N+1 mV, byte#6#7 cell voltage N+2 mV
-    // Notes :Equalization and alarm bytes "Balance with report"
-    //  BIT0 means equalized battery (0) Stanby / (1) charging cell
-    //  BIT1 means equalized battery (0) Stanby / (1) discharge cell
-    //  BIT4 Number of units set (0) match correctly / (1) don't match
-    //  BIT5 Wire Resistance is (0) normal / (1) Bad
-    // Identify quantity is number of cell check by BMS, number of cells is the numer put in setting
-    // The Cell Number N is the number of the firt cell voltage in the frame
-    // Balanced Switch : 0x01 = On / 0x00 = Off
+  // Only accept frames from the two known BMS (any other CAN2 traffic was
+  // previously decoded as BMS #1 data) and only complete 8 byte frames
+  // (all frame types read up to byte 7).
+  int bmsn = p_frame->MsgID;
+  if (p_frame->FIR.B.FF != CAN_frame_std || (bmsn != 1 && bmsn != 2))
+    return;
+  if (p_frame->FIR.B.DLC < 8)
+    return;
 
-    int bmsn = p_frame->MsgID;
-    //ESP_LOGD(TAG, "BMS Number : %02d", bmsn);
-
-    switch (CAN_BYTE(0))
+  switch (CAN_BYTE(0))
+  {
+    case 0x01: // Temperation °C, Total Voltage, Average Cell Voltage, Number Cell Check
     {
-      case 0x01: // Temperation °C, Total Voltage, Average Cell Voltage, Number Cell Check
-      {
-        int tempjk = CAN_UINT(1); // Temperature Sensor
-        if (bmsn == 1) {
-          BmsSetCellTemperature(1, tempjk);
-        } else {
-          BmsSetCellTemperature(2, tempjk);
-        }
-        int totalvoltagejk = CAN_UINT(3); // Total Voltage BMS
-        int avgvoltagecell = CAN_UINT(5); // Average Voltage Cell
-        int detectedcell = CAN_BYTE(7); // Number of Cell detected
-        ESP_LOGD(TAG, "BMS Nb : %02d, Temp : %02d, TotalVoltage : %04d, AvgCellVolt : %04d, NbCell : %02d", bmsn, tempjk, totalvoltagejk, avgvoltagecell, detectedcell);
-
-        break;
-      }
-      case 0x02: // Highest Cell Number, Lowest Cell Number, Status Equal, Max diff Volt mV, Equal Current mA
-      {
-        int highestcell = CAN_BYTE(1); // Number highest Cell
-        int lowestcell = CAN_BYTE(2); // Number Lowest Cell
-        int balstatus = CAN_BYTE(3); // Balance status report
-        int voltdiff = CAN_UINT(4); // Largest volt Differential
-        int equalizcurrent = CAN_UINT(6); // Equalization current realtime
-        ESP_LOGD(TAG, "BMS NbH : %02d, NbL : %02d, BalStatus : %02x, VolDiff : %04d, EquaCurr : %04d", highestcell, lowestcell, balstatus, voltdiff, equalizcurrent);
-        break;
-      }
-      case 0x03: // Setting BMS Trigger Diff Voltage mV, Max Balance Current Ma, Active Balanced, Nb cell Setting
-      {
-        int triggerdiffvolt = CAN_UINT(1); // Trigger diff voltage for balancing
-        int maxbalcurr = CAN_UINT(3); // Max Current Set for balancing
-        int balswitch = CAN_BYTE(5); // Balancing switch 0x00 = Off; 0x01 = On
-        int nbcellset = CAN_BYTE(6); // Number Cells Set
-        ESP_LOGD(TAG, "BMS triggerV : %04d, MaxCurr : %04d, SwitchBal : %02x, NbCellSet : %02d", triggerdiffvolt, maxbalcurr, balswitch, nbcellset);
-        break;
-      }
-      case 0x04: // Cell voltage N, N+1 and N+2 in mV
-      {
-        switch (CAN_BYTE(1))
-        {
-          case 0x00: // Cells 1-3
-          {
-            if (bmsn == 2) {
-              jkbms_cell[20].volt_act = CAN_UINT(2); // Cell N
-              jkbms_cell[21].volt_act = CAN_UINT(4); // Cell N+1
-              jkbms_cell[22].volt_act = CAN_UINT(6); // Cell N+2
-            } else {
-              jkbms_cell[0].volt_act = CAN_UINT(2); // Cell N
-              jkbms_cell[1].volt_act = CAN_UINT(4); // Cell N+1
-              jkbms_cell[2].volt_act = CAN_UINT(6); // Cell N+2
-            }
-            break;
-          }
-          case 0x03: // Cells 4-6
-          {
-            if (bmsn == 2) {
-              jkbms_cell[23].volt_act = CAN_UINT(2); // Cell N
-              jkbms_cell[24].volt_act = CAN_UINT(4); // Cell N+1
-              jkbms_cell[25].volt_act = CAN_UINT(6); // Cell N+2
-            } else {
-              jkbms_cell[3].volt_act = CAN_UINT(2); // Cell N
-              jkbms_cell[4].volt_act = CAN_UINT(4); // Cell N+1
-              jkbms_cell[5].volt_act = CAN_UINT(6); // Cell N+2
-            }
-            break;
-          }
-          case 0x06: // Cells 7-9
-          {
-            if (bmsn == 2) {
-              jkbms_cell[26].volt_act = CAN_UINT(2); // Cell N
-              jkbms_cell[27].volt_act = CAN_UINT(4); // Cell N+1
-              jkbms_cell[28].volt_act = CAN_UINT(6); // Cell N+2
-            } else {
-              jkbms_cell[6].volt_act = CAN_UINT(2); // Cell N
-              jkbms_cell[7].volt_act = CAN_UINT(4); // Cell N+1
-              jkbms_cell[8].volt_act = CAN_UINT(6); // Cell N+2
-            }
-            break;
-          }
-          case 0x09: // Cells 10-12
-          {
-            if (bmsn == 2) {
-              jkbms_cell[29].volt_act = CAN_UINT(2); // Cell N
-              jkbms_cell[30].volt_act = CAN_UINT(4); // Cell N+1
-              jkbms_cell[31].volt_act = CAN_UINT(6); // Cell N+2
-            } else {
-              jkbms_cell[9].volt_act = CAN_UINT(2); // Cell N
-              jkbms_cell[10].volt_act = CAN_UINT(4); // Cell N+1
-              jkbms_cell[11].volt_act = CAN_UINT(6); // Cell N+2
-            }
-            break;
-          }
-          case 0x0C: // Cells 13-15
-          {
-            if (bmsn == 2) {
-              jkbms_cell[32].volt_act = CAN_UINT(2); // Cell N
-              jkbms_cell[33].volt_act = CAN_UINT(4); // Cell N+1
-              jkbms_cell[34].volt_act = CAN_UINT(6); // Cell N+2
-            } else {
-              jkbms_cell[12].volt_act = CAN_UINT(2); // Cell N
-              jkbms_cell[13].volt_act = CAN_UINT(4); // Cell N+1
-              jkbms_cell[14].volt_act = CAN_UINT(6); // Cell N+2
-            }
-            break;
-          }
-          case 0x0F: // Cells 16-18
-          {
-            if (bmsn == 2) {
-              jkbms_cell[35].volt_act = CAN_UINT(2); // Cell N
-              jkbms_cell[36].volt_act = CAN_UINT(4); // Cell N+1
-              //jkbms_cell[37].volt_act = CAN_UINT(6); // Cell N+2
-            } else {
-              jkbms_cell[15].volt_act = CAN_UINT(2); // Cell N
-              jkbms_cell[16].volt_act = CAN_UINT(4); // Cell N+1
-              jkbms_cell[17].volt_act = CAN_UINT(6); // Cell N+2
-            }
-            break;
-          }
-          case 0x12: // Cells 19-21
-          {
-            if (bmsn == 2) {
-              //jkbms_cell[38].volt_act = CAN_UINT(2); // Cell N
-              //jkbms_cell[39].volt_act = CAN_UINT(4); // Cell N+1
-              //jkbms_cell[40].volt_act = CAN_UINT(6); // Cell N+2
-            } else {
-              jkbms_cell[18].volt_act = CAN_UINT(2); // Cell N
-              jkbms_cell[19].volt_act = CAN_UINT(4); // Cell N+1
-              //jkbms_cell[20] = CAN_UINT(6); // Cell N+2
-            }
-            break;
-          }
-          case 0x15: // Cells 22-24
-          {
-            if (bmsn == 2) {
-              //jkbms_cell[41].volt_act = CAN_UINT(2); // Cell N
-              //jkbms_cell[42].volt_act = CAN_UINT(4); // Cell N+1
-              //jkbms_cell[43].volt_act = CAN_UINT(6); // Cell N+2
-            } else {
-              //jkbms_cell[21].volt_act = CAN_UINT(2); // Cell N
-              //jkbms_cell[22].volt_act = CAN_UINT(4); // Cell N+1
-              //jkbms_cell[23].volt_act = CAN_UINT(6); // Cell N+2
-            }
-            break;
-          }
-        }
-        int i;
-        for (i = 0; i < 37; i++) {
-          BmsSetCellVoltage(i, (float) jkbms_cell[i].volt_act * 0.001);
-          //BmsSetCellVoltage(k + 1, 0.001 * v1jk);
-          //BmsSetCellVoltage(k + 2, 0.001 * v2jk);
-          //BmsSetCellVoltage(k + 3, 0.001 * v3jk);
-          //ESP_LOGD(TAG, "BMS %02d, NbCell : %02x, CellN %04d %04d %04d", bmsn, k, v1jk, v2jk, v3jk);
-          //ESP_LOGD(TAG, "BMS %02d, Cells volt : %04d", i, jkbms_cell[i].volt_act);
-        }
-
-       break;
+      int tempjk = (int16_t)CAN_UINT(1); // Temperature Sensor (signed)
+      // Temperature readings are 0 based (arrangement: 2 sensors):
+      // BMS #1 -> index 0, BMS #2 -> index 1 (index 2 was out of range
+      // and silently dropped by BmsSetCellTemperature)
+      BmsSetCellTemperature(bmsn - 1, tempjk);
+      int totalvoltagejk = CAN_UINT(3); // Total Voltage BMS
+      int avgvoltagecell = CAN_UINT(5); // Average Voltage Cell
+      int detectedcell = CAN_BYTE(7); // Number of Cell detected
+      ESP_LOGD(TAG, "BMS Nb : %02d, Temp : %02d, TotalVoltage : %04d, AvgCellVolt : %04d, NbCell : %02d", bmsn, tempjk, totalvoltagejk, avgvoltagecell, detectedcell);
+      break;
+    }
+    case 0x02: // Highest Cell Number, Lowest Cell Number, Status Equal, Max diff Volt mV, Equal Current mA
+    {
+      int highestcell = CAN_BYTE(1); // Number highest Cell
+      int lowestcell = CAN_BYTE(2); // Number Lowest Cell
+      int balstatus = CAN_BYTE(3); // Balance status report
+      int voltdiff = CAN_UINT(4); // Largest volt Differential
+      int equalizcurrent = CAN_UINT(6); // Equalization current realtime
+      ESP_LOGD(TAG, "BMS %d NbH : %02d, NbL : %02d, BalStatus : %02x, VolDiff : %04d, EquaCurr : %04d", bmsn, highestcell, lowestcell, balstatus, voltdiff, equalizcurrent);
+      break;
+    }
+    case 0x03: // Setting BMS Trigger Diff Voltage mV, Max Balance Current Ma, Active Balanced, Nb cell Setting
+    {
+      int triggerdiffvolt = CAN_UINT(1); // Trigger diff voltage for balancing
+      int maxbalcurr = CAN_UINT(3); // Max Current Set for balancing
+      int balswitch = CAN_BYTE(5); // Balancing switch 0x00 = Off; 0x01 = On
+      int nbcellset = CAN_BYTE(6); // Number Cells Set
+      ESP_LOGD(TAG, "BMS %d triggerV : %04d, MaxCurr : %04d, SwitchBal : %02x, NbCellSet : %02d", bmsn, triggerdiffvolt, maxbalcurr, balswitch, nbcellset);
+      break;
+    }
+    case 0x04: // Cell voltage N, N+1 and N+2 in mV
+    {
+      // BMS #1 handles cells 0..19, BMS #2 cells 20..36 of the pack.
+      // Same mapping as the former per-frame switch (N = 0,3,6..18),
+      // but only the 3 cells carried by this frame are updated: the former
+      // code pushed all 37 cells (incl. stale / never received ones) into
+      // the BMS statistics on every frame.
+      const int first = (bmsn == 2) ? 20 : 0;
+      const int limit = (bmsn == 2) ? BATT_CELLS : 20;
+      int n = CAN_BYTE(1);
+      for (int j = 0; j < 3; j++) {
+        int idx = first + n + j;
+        if (n + j >= 24 || idx >= limit)
+          break;
+        jkbms_cell[idx].volt_act = CAN_UINT(2 + 2 * j);
+        BmsSetCellVoltage(idx, (float) jkbms_cell[idx].volt_act * 0.001);
       }
       break;
     }
-    break;
+    default:
+      break;
   }
-
-  //default:
-  //{
-  //  break;
-  //}
-
- }
 }
 
 OvmsVehicle::vehicle_command_t OvmsVehicleVectrixVX1::CommandStartBalance()
