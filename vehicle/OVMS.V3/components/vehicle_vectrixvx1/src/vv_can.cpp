@@ -324,8 +324,10 @@ void OvmsVehicleVectrixVX1::IncomingFrameCan1(CAN_frame_t *p_frame) {
     // vv_clock=(((CAN_BYTE(0)*60) + CAN_BYTE(1))*60) + CAN_BYTE(2);
 
     // check If Go Ready "ignition"
-    uint8_t indGoReady = ((CAN_BYTE(0) & 0x01) || (CAN_BYTE(0) & 0x04));
-    if (indGoReady == 5) {
+    // bit 0 = Ready, bit 2 = Go: vehicle is "on" when both are set
+    // (the former "(a || b) == 5" test could never be true)
+    uint8_t indGoReady = CAN_BYTE(0) & 0x05;
+    if (indGoReady == 0x05) {
       StandardMetrics.ms_v_env_on->SetValue(true);
     } else {
       StandardMetrics.ms_v_env_on->SetValue(false);
