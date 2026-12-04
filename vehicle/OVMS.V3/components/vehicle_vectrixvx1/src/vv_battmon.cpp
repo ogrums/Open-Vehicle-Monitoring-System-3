@@ -52,9 +52,20 @@ void OvmsVehicleVectrixVX1::BatteryInit()
   //BmsSetCellDefaultThresholdsVoltage(0.020, 0.030);
   //BmsSetCellDefaultThresholdsTemperature(2.0, 3.0);
 
-  BmsSetCellArrangementVoltage(37, 1);
-  BmsSetCellArrangementTemperature(2, 1);
-  BmsSetCellLimitsVoltage(3.2, 4.2);
+  // Default: original pack BMS on CAN1 (0x00FDF040 / 0x00FEF340).
+  // Set config xvv jkbms to true to use the JK BMS on CAN2 instead.
+  if (m_cfg_jkbms)
+    {
+    BmsSetCellArrangementVoltage(37, 1);
+    BmsSetCellArrangementTemperature(2, 1);
+    BmsSetCellLimitsVoltage(3.2, 4.2);
+    }
+  else
+    {
+    BmsSetCellArrangementVoltage(40, 10);
+    BmsSetCellArrangementTemperature(4, 1);
+    BmsSetCellLimitsVoltage(2.6, 3.60);
+    }
   BmsSetCellLimitsTemperature(-5, 35);
   BmsSetCellDefaultThresholdsVoltage(0.020, 0.030);
   BmsSetCellDefaultThresholdsTemperature(2.0, 3.0);
@@ -74,8 +85,25 @@ void OvmsVehicleVectrixVX1::BatteryReset()
 /**
  * Ticker1: Called every second
  */
+void OvmsVehicleVectrixVX1::ConfigChanged(OvmsConfigParam* param)
+{
+  if (param && param->GetName() != "xvv")
+    return;
+  bool prev = m_cfg_jkbms;
+  m_cfg_jkbms = MyConfig.GetParamValueBool("xvv", "jkbms", false);
+  if (prev != m_cfg_jkbms)
+    {
+    ESP_LOGI(TAG, "BMS source set to %s", m_cfg_jkbms ? "JK" : "OEM");
+    BatteryReset();
+    BatteryInit();
+    }
+}
+
 void OvmsVehicleVectrixVX1::Ticker10(uint32_t ticker)
 {
+  // Poll the JK equalizers only when they are selected as the pack BMS source.
+  if (!m_cfg_jkbms)
+    return;
   ESP_LOGD(TAG, "Send Request BMS");
   SendRequestInfoBmsOne();
   SendRequestInfoBmsTwo();

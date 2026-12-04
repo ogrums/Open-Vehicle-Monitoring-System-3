@@ -398,7 +398,8 @@ void OvmsVehicleVectrixVX1::IncomingFrameCan2(CAN_frame_t *p_frame) {
       // Temperature readings are 0 based (arrangement: 2 sensors):
       // BMS #1 -> index 0, BMS #2 -> index 1 (index 2 was out of range
       // and silently dropped by BmsSetCellTemperature)
-      BmsSetCellTemperature(bmsn - 1, tempjk);
+      if (m_cfg_jkbms)
+        BmsSetCellTemperature(bmsn - 1, tempjk);
       int totalvoltagejk = CAN_UINT(3); // Total Voltage BMS
       int avgvoltagecell = CAN_UINT(5); // Average Voltage Cell
       int detectedcell = CAN_BYTE(7); // Number of Cell detected
@@ -439,7 +440,8 @@ void OvmsVehicleVectrixVX1::IncomingFrameCan2(CAN_frame_t *p_frame) {
         if (n + j >= 24 || idx >= limit)
           break;
         jkbms_cell[idx].volt_act = CAN_UINT(2 + 2 * j);
-        BmsSetCellVoltage(idx, (float) jkbms_cell[idx].volt_act * 0.001);
+        if (m_cfg_jkbms)
+          BmsSetCellVoltage(idx, (float) jkbms_cell[idx].volt_act * 0.001);
       }
       break;
     }

@@ -74,8 +74,10 @@ class OvmsVehicleVectrixVX1: public OvmsVehicle
     static size_t m_modifier;
     OvmsMetricString *m_version;
     virtual void Ticker10(uint32_t ticker);
+    virtual void ConfigChanged(OvmsConfigParam* param);
     void SendRequestInfoBmsOne();
     void SendRequestInfoBmsTwo();
+    bool m_cfg_jkbms = false; // true: JK BMS feeds v.b.* cells/temps (default: OEM BMS)
 
   // --------------------------------------------------------------------------
   // General status
