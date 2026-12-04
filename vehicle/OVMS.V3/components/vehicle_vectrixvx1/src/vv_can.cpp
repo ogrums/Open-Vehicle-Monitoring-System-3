@@ -193,39 +193,34 @@ void OvmsVehicleVectrixVX1::IncomingFrameCan1(CAN_frame_t *p_frame) {
     u = ((((unsigned int)CAN_BYTE(1) & 0xff) << 8) +
          ((unsigned int)CAN_BYTE(0) & 0xff));
 
+    // Twist grip: 625 = neutral (dead band 620..630),
+    // 625..835 = drive (throttle 0..100%), 625..535 = regen (0..100%).
+    // Signed arithmetic: the former unsigned (625 - u) * -100 wrapped around.
+    int pct;
     if (u > 0x0276) {
+      pct = ((int)u - 625) * 100 / 210;
+      if (pct > 100) pct = 100;
       *StdMetrics.ms_v_env_gear = (int)1;
-      vx1_accel_pedal = (float)((u - 625) * 100 / 210);
-      *StdMetrics.ms_v_env_throttle =
-          (float)(vx1_accel_pedal); // 840 = maxthrottle value - 530 min
-                                    // throttle value
-      *StdMetrics.ms_v_env_footbrake = 0;
+      *StdMetrics.ms_v_env_throttle = (float)pct;
+      *StdMetrics.ms_v_env_footbrake = (float)0;
     } else if (u < 0x026C) {
+      pct = (625 - (int)u) * 100 / 90;
+      if (pct > 100) pct = 100;
       *StdMetrics.ms_v_env_gear = (int)-1;
-      vx1_accel_pedal = (float)((625 - u) * -100 / 90);
-      *StdMetrics.ms_v_env_footbrake = (float)(vx1_accel_pedal);
-      *StdMetrics.ms_v_env_throttle = 0;
+      *StdMetrics.ms_v_env_footbrake = (float)pct;
+      *StdMetrics.ms_v_env_throttle = (float)0;
     } else {
       // Neutral Throttle position between 620 and 630
+      pct = 0;
       *StdMetrics.ms_v_env_gear = (int)0;
-      *StdMetrics.ms_v_env_throttle = 0;
-      *StdMetrics.ms_v_env_footbrake = 0;
-      vx1_accel_pedal = 0;
+      *StdMetrics.ms_v_env_throttle = (float)0;
+      *StdMetrics.ms_v_env_footbrake = (float)0;
     }
 
-    // running average over 2 samples:
-    // u = (vx1_accel_pedal + u + 1) >> 1;
-
-    // kickdown detection:
-    // s = KickdownThreshold(vx1_accel_pedal);
-    // if ( ((s > 0) && (u > ((unsigned int)vx1_accel_pedal + s)))
-    //  || ((vx1_kickdown_level > 0) && (u > vx1_kickdown_level)) )
-    //{
-    vx1_kickdown_level = u;
-    //  m_sevcon->Kickdown(true);
-    //}
-
-    vx1_accel_pedal = u;
+    // vx1_accel_pedal / vx1_kickdown_level are UINT8: store the percentage
+    // (the raw 10 bit value was truncated before)
+    vx1_accel_pedal = (UINT8)pct;
+    vx1_kickdown_level = (UINT8)pct;
 
     break;
   }
