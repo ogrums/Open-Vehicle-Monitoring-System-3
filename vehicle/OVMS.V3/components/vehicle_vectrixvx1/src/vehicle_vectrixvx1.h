@@ -103,7 +103,6 @@ class OvmsVehicleVectrixVX1: public OvmsVehicle
     #define CAN_STATUS_CHARGING     0x1F        //  byte 7 = 0x1F: 0 != Charging
     #define CAN_STATUS_OFFLINE      0x40        //  bit 6 = 0x40: 1 = Switch-ON/-OFF phase / 0 = normal operation
     #define CAN_STATUS_ONLINE       0x80        //  bit 7 = 0x80: 1 = CAN-Bus online (test flag to detect offline)
-    unsigned char vx1_status = CAN_STATUS_OFFLINE;
 
 
     int cfg_suffsoc = 0;                            // Configured sufficient SOC
@@ -111,7 +110,6 @@ class OvmsVehicleVectrixVX1: public OvmsVehicle
 
     int vx1_chargeduration = 0;           // charge duration in seconds
 
-    unsigned int vx1_range_est = 50;              // Vectrix estimated range in km
 
     unsigned int vx1_speed = 0;                   // current speed in 1/100 km/h
     unsigned int vx1_dist = 0;                    // cyclic distance counter in 1/10 m = 10 cm
@@ -151,7 +149,6 @@ class OvmsVehicleVectrixVX1: public OvmsVehicle
 
     char m_vin[18];
     char m_type[5];
-    uint16_t m_charge_w;
 
 
     // --------------------------------------------------------------------------

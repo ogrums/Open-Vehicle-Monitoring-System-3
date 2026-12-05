@@ -139,15 +139,6 @@ void OvmsVehicleVectrixVX1::IncomingFrameCan1(CAN_frame_t *p_frame) {
 
   case 0x00FEF105: // MC voltage and speed + Power
   {
-    // RANGE:
-    // we need to check for charging, as the Twizy
-    // does not update range during charging
-    if (((vx1_status & 0x60) == 0) && (can_databuffer[5] != 0xff) &&
-        (can_databuffer[5] > 0)) {
-      vx1_range_est = can_databuffer[5];
-      // car values derived in ticker1()
-    }
-
     // SPEED:
     u = ((((unsigned int)CAN_BYTE(2) & 0xff) << 8) +
          ((unsigned int)CAN_BYTE(1) & 0xff));
@@ -200,9 +191,6 @@ void OvmsVehicleVectrixVX1::IncomingFrameCan1(CAN_frame_t *p_frame) {
 
   case 0x00F00300: // Gear selector
   {
-    // twizy_status low nibble:
-    vx1_status = (vx1_status & 0xF0) | (CAN_BYTE(1) & 0x09);
-
     // accelerator throttle:
     u = ((((unsigned int)CAN_BYTE(1) & 0xff) << 8) +
          ((unsigned int)CAN_BYTE(0) & 0xff));
@@ -259,11 +247,11 @@ void OvmsVehicleVectrixVX1::IncomingFrameCan1(CAN_frame_t *p_frame) {
     // Spec (PGN FEF1, SA 0x4C): bytes 2,1 = charge current "pointer",
     // 1 A per 2560 counts (the charger reuses the speed field, 1 A = 10 km/h).
     // The former code read bytes 1,0 / 256 ("charge_v").
-    // Note: m_charge_w is never set, so the former test (charge_v != 0 &&
-    // m_charge_w != 0) was always false: this frame forced
-    // v.c.charging=false / v.c.state=done on every reception, overriding
-    // the charger status decoded from 0x00FEF74C. The charge-in-progress
-    // flag is now owned by 0x00FEF74C; this frame only derives the state.
+    // The former test depended on a member that was never set, so this frame
+    // forced v.c.charging=false / v.c.state=done on every reception,
+    // overriding the charger status decoded from 0x00FEF74C. The
+    // charge-in-progress flag is now owned by 0x00FEF74C; this frame only
+    // derives the state.
     float charge_a = (float)((CAN_BYTE(2) << 8) | CAN_BYTE(1)) / 2560;
     bool charging = (charge_a > 0.05f) && StandardMetrics.ms_v_charge_inprogress->AsBool();
     StandardMetrics.ms_v_charge_pilot->SetValue(charging);

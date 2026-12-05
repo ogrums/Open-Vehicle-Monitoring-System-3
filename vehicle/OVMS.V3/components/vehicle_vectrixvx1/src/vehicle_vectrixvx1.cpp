@@ -72,7 +72,6 @@ OvmsVehicleVectrixVX1::OvmsVehicleVectrixVX1()
 
   memset(m_vin,0,sizeof(m_vin));
   memset(m_type,0,sizeof(m_type));
-  m_charge_w = 0;
 
   //StandardMetrics.ms_v_bat_12v_voltage->SetValue(12.6);
   //StandardMetrics.ms_v_bat_12v_voltage_alert->SetValue(false);
