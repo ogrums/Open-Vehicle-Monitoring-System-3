@@ -145,6 +145,8 @@ class OvmsVehicleVectrixVX1: public OvmsVehicle
     void InitChargeMetrics();
     void InitBikeMetrics();
     void InitControllerMetrics();
+    void InitHealthMetrics();
+    float m_cfg_cap_nom_ah = 0;      // config xvv cap_nom_ah: nominal pack capacity (Ah), 0 = v.b.soh not computed
     void NotifyChargeDone() override;
     static std::string ChargeEndText(uint8_t code);
     void UpdateChargeEndReason(uint8_t cp_cc_code, uint8_t cc_cv_code);
@@ -186,6 +188,16 @@ class OvmsVehicleVectrixVX1: public OvmsVehicle
     OvmsMetricFloat*  m_mc_tf_cap;         // xvv.mc.torque.factor.cap    FEF5 b3
     OvmsMetricFloat*  m_mc_tf_heatsink;    // xvv.mc.torque.factor.heatsink FEF5 b4
     OvmsMetricBool*   m_mc_derating;       // xvv.mc.derating     torque factor < 100 %
+
+    // battery health
+    OvmsMetricInt*    m_c_cycles_opp;      // xvv.c.cycles.opp    FEF84C b1:0
+    OvmsMetricInt*    m_c_cycles_deep;     // xvv.c.cycles.deep   FEF84C b3:2
+    OvmsMetricFloat*  m_b_km_life;         // xvv.b.km.life       FEF94C b7:6
+    OvmsMetricFloat*  m_b_disch_km;        // xvv.b.discharge.km  FEF94C b0
+    OvmsMetricFloat*  m_b_disch_ah;        // xvv.b.discharge.ah  FEF94C b1
+    OvmsMetricFloat*  m_b_kmah_avg;        // xvv.b.kmah.avg      FEF94C b2 * 0.1
+    OvmsMetricFloat*  m_b_kmah_life;       // xvv.b.kmah.life     FEF94C b3 * 0.1
+    OvmsMetricFloat*  m_b_kmah_window;     // xvv.b.kmah.window   FEE24C b0 * 0.1
 
 
   // --------------------------------------------------------------------------

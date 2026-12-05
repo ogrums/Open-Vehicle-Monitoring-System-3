@@ -94,6 +94,7 @@ void OvmsVehicleVectrixVX1::ConfigChanged(OvmsConfigParam* param)
 {
   if (param && param->GetName() != "xvv")
     return;
+  m_cfg_cap_nom_ah = MyConfig.GetParamValueFloat("xvv", "cap_nom_ah", 0);
   bool prev = m_cfg_jkbms;
   m_cfg_jkbms = MyConfig.GetParamValueBool("xvv", "jkbms", false);
   if (prev != m_cfg_jkbms)

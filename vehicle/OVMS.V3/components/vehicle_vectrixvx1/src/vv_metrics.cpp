@@ -87,6 +87,21 @@ void OvmsVehicleVectrixVX1::InitControllerMetrics()
 }
 
 /**
+ * Battery health metrics: charger lifetime counters, consumption
+ */
+void OvmsVehicleVectrixVX1::InitHealthMetrics()
+{
+  m_c_cycles_opp   = MyMetrics.InitInt("xvv.c.cycles.opp", SM_STALE_NONE, 0);
+  m_c_cycles_deep  = MyMetrics.InitInt("xvv.c.cycles.deep", SM_STALE_NONE, 0);
+  m_b_km_life      = MyMetrics.InitFloat("xvv.b.km.life", SM_STALE_NONE, 0, Kilometers);
+  m_b_disch_km     = MyMetrics.InitFloat("xvv.b.discharge.km", SM_STALE_NONE, 0, Kilometers);
+  m_b_disch_ah     = MyMetrics.InitFloat("xvv.b.discharge.ah", SM_STALE_NONE, 0, AmpHours);
+  m_b_kmah_avg     = MyMetrics.InitFloat("xvv.b.kmah.avg", SM_STALE_NONE, 0);
+  m_b_kmah_life    = MyMetrics.InitFloat("xvv.b.kmah.life", SM_STALE_NONE, 0);
+  m_b_kmah_window  = MyMetrics.InitFloat("xvv.b.kmah.window", SM_STALE_NONE, 0);
+}
+
+/**
  * Plain text for a charger end-of-charge code.
  *
  * Two encodings exist in the documentation and cannot be told apart for

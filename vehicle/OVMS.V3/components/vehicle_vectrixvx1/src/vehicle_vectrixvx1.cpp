@@ -81,12 +81,14 @@ OvmsVehicleVectrixVX1::OvmsVehicleVectrixVX1()
   InitChargeMetrics();
   InitBikeMetrics();
   InitControllerMetrics();
+  InitHealthMetrics();
 
   RegisterCanBus(1,CAN_MODE_ACTIVE,CAN_SPEED_250KBPS);
   RegisterCanBus(2,CAN_MODE_ACTIVE,CAN_SPEED_250KBPS);
 
   MyConfig.RegisterParam("xvv", "Vectrix VX1", true, true);
   m_cfg_jkbms = MyConfig.GetParamValueBool("xvv", "jkbms", false);
+  m_cfg_cap_nom_ah = MyConfig.GetParamValueFloat("xvv", "cap_nom_ah", 0);
 
  /** Test change to integration vv_battmon
   BmsSetCellArrangementVoltage(40, 10);

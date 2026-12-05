@@ -129,7 +129,13 @@ void OvmsVehicleVectrixVX1::IncomingFrameCan1(CAN_frame_t *p_frame) {
     {
       unsigned int cap_ah = CAN_UINTL(4);
       if (cap_ah != 0 && cap_ah != 0xFFFF)
+        {
         StandardMetrics.ms_v_bat_cac->SetValue((float)cap_ah, AmpHours);
+        // v.b.soh only if the nominal pack capacity is configured
+        // (config xvv cap_nom_ah, in Ah): measured / nominal.
+        if (m_cfg_cap_nom_ah > 0)
+          StandardMetrics.ms_v_bat_soh->SetValue((float)cap_ah * 100.0f / m_cfg_cap_nom_ah, Percentage);
+        }
     }
     StandardMetrics.ms_v_bat_coulomb_used->SetValue((float)CAN_UINTL(4));
     break;
@@ -159,8 +165,9 @@ void OvmsVehicleVectrixVX1::IncomingFrameCan1(CAN_frame_t *p_frame) {
     // v.e.on = vehicle ready to move (owner's definition): Ready indicator ON
     // and Go indicator ON, both steady (01), not flashing (10).
     // (Go = motor ON. Power enable, bits 5:4, only follows the key and does
-    // not mean the bike can move.) Previously decoded from the IC clock frame
-    // 0x18FEE617, where byte 0 is the clock hour, so v.e.on was meaningless).
+    // not mean the bike can move.) It was previously decoded from the IC clock
+    // frame 0x18FEE617, where byte 0 is the clock hour, so v.e.on was
+    // meaningless.
     bool ready = (CAN_BYTE(0) & 0x03) == 0x01;
     bool go    = ((CAN_BYTE(0) >> 2) & 0x03) == 0x01;
     StandardMetrics.ms_v_env_on->SetValue(ready && go);
@@ -376,9 +383,34 @@ void OvmsVehicleVectrixVX1::IncomingFrameCan1(CAN_frame_t *p_frame) {
     break;
   }
 
-  case 0x00fee24c: // Charging related
+  case 0x00fee24c: // Charger: running consumption
   {
-    // to-do
+    // Byte 0: running Km/Ah average over an 8 sample window (0.8 km), 0.1 km/Ah
+    m_b_kmah_window->SetValue((float)CAN_BYTE(0) * 0.1f);
+    break;
+  }
+
+  case 0x00fef84c: // Charger: charge cycle counters
+  {
+    // Bytes 1,0: opportunity charge count; bytes 3,2: deep charge count
+    // (lifetime, 1 count/bit).
+    m_c_cycles_opp->SetValue((int)CAN_UINTL(0));
+    m_c_cycles_deep->SetValue((int)CAN_UINTL(2));
+    break;
+  }
+
+  case 0x00fef94c: // Charger: discharge / consumption / lifetime
+  {
+    // Byte 0: km this discharge (1 km/bit); byte 1: Ah used this discharge
+    // (1 Ah/bit); byte 2: average km/Ah of this discharge (0.1 km/Ah/bit);
+    // byte 3: lifetime average km/Ah (0.1); bytes 5,4: lifetime Ah discharged
+    // (1 Ah/bit); bytes 7,6: lifetime km (1 km/bit).
+    m_b_disch_km->SetValue((float)CAN_BYTE(0), Kilometers);
+    m_b_disch_ah->SetValue((float)CAN_BYTE(1), AmpHours);
+    m_b_kmah_avg->SetValue((float)CAN_BYTE(2) * 0.1f);
+    m_b_kmah_life->SetValue((float)CAN_BYTE(3) * 0.1f);
+    StdMetrics.ms_v_bat_coulomb_used_total->SetValue((float)CAN_UINTL(4), AmpHours);
+    m_b_km_life->SetValue((float)CAN_UINTL(6), Kilometers);
     break;
   }
 
@@ -482,6 +514,9 @@ void OvmsVehicleVectrixVX1::IncomingFrameCan1(CAN_frame_t *p_frame) {
       StdMetrics.ms_v_charge_kwh->SetValue(m_charge_wh / 1000.0f, kWh);
     }
     m_ah_last = ah;
+    // Bytes 3,2: lifetime Ah delivered by the charger (1 Ah/bit, rolls over
+    // at 65535). Charger side only: regen Ah are not included.
+    StdMetrics.ms_v_bat_coulomb_recd_total->SetValue((float)CAN_UINTL(2), AmpHours);
     // Bytes 6,7: end of charge reasons
     UpdateChargeEndReason(CAN_BYTE(6), CAN_BYTE(7));
     break;
