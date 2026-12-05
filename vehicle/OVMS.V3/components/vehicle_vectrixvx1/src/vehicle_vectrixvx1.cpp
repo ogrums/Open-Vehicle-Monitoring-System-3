@@ -77,6 +77,9 @@ OvmsVehicleVectrixVX1::OvmsVehicleVectrixVX1()
   //StandardMetrics.ms_v_bat_12v_voltage_alert->SetValue(false);
   //StandardMetrics.ms_v_charge_type->SetValue(undefined);
 
+  // extra metrics (before the CAN buses: the RX handler uses them)
+  InitChargeMetrics();
+
   RegisterCanBus(1,CAN_MODE_ACTIVE,CAN_SPEED_250KBPS);
   RegisterCanBus(2,CAN_MODE_ACTIVE,CAN_SPEED_250KBPS);
 

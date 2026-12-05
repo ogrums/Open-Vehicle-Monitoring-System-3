@@ -138,6 +138,29 @@ class OvmsVehicleVectrixVX1: public OvmsVehicle
 
 
   // --------------------------------------------------------------------------
+  // Extra read-only metrics (vv_metrics.cpp), custom ones in the xvv.* namespace
+  //
+
+  protected:
+    void InitChargeMetrics();
+    void NotifyChargeDone() override;
+    static std::string ChargeEndText(uint8_t code);
+    void UpdateChargeEndReason(uint8_t cp_cc_code, uint8_t cc_cv_code);
+
+    float m_ah_last = -1;            // last "Ah this charge" value (charger), -1 = none yet
+    float m_charge_wh = 0;           // energy of the running charge, integrated (Wh)
+
+    // charge
+    OvmsMetricBool*   m_c_active;          // xvv.c.active        FF0A4C b1 bit 0
+    OvmsMetricString* m_c_mode;            // xvv.c.mode          FF0A4C b1 bits 3:1
+    OvmsMetricFloat*  m_c_current_li;      // xvv.c.current.li    FF0A4C b5:4 * 0.1 A
+    OvmsMetricFloat*  m_c_volt_filt;       // xvv.c.voltage.filt  FF0A4C b3 V
+    OvmsMetricFloat*  m_c_ah;              // xvv.c.ah            FEE14C b4 * 0.25 Ah
+    OvmsMetricString* m_c_end_reason;      // xvv.c.end.reason    FEE14C b6/b7
+    OvmsMetricString* m_c_end_raw;         // xvv.c.end.raw
+
+
+  // --------------------------------------------------------------------------
   // Webserver subsystem
   //  - implementation: vv_web.(h,cpp)
   //

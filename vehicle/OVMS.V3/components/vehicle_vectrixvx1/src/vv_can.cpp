@@ -337,7 +337,12 @@ void OvmsVehicleVectrixVX1::IncomingFrameCan1(CAN_frame_t *p_frame) {
     bool charging = (charge_a > 0.05f) && StandardMetrics.ms_v_charge_inprogress->AsBool();
     StandardMetrics.ms_v_charge_pilot->SetValue(charging);
     StandardMetrics.ms_v_charge_mode->SetValue("standard");
-    StandardMetrics.ms_v_charge_state->SetValue(charging ? "charging" : "done");
+    // "done" only after a charge (not at power-up with the bike idle), so
+    // that the framework's charge done notification means a finished charge.
+    if (charging)
+      StandardMetrics.ms_v_charge_state->SetValue("charging");
+    else if (StandardMetrics.ms_v_charge_state->AsString() == "charging")
+      StandardMetrics.ms_v_charge_state->SetValue("done");
     StandardMetrics.ms_v_charge_substate->SetValue("onrequest");
     break;
   }
@@ -362,26 +367,64 @@ void OvmsVehicleVectrixVX1::IncomingFrameCan1(CAN_frame_t *p_frame) {
 
   case 0x00fefc4c: // SOC
   {
+    // Byte 0 = "Battery Indicator Level" (fuel gauge), 0.4 %/bit; the owner
+    // confirmed the 0.390625 %/bit scale (100/256).
     StandardMetrics.ms_v_bat_soc->SetValue((float)(CAN_BYTE(0) * 0.390625));
+    // Byte 1 = charger heatsink temperature, 1 degC/bit
+    StandardMetrics.ms_v_charge_temp->SetValue((float)CAN_BYTE(1), Celcius);
     break;
   }
 
-  case 0x00fefd4c: // SOC
+  case 0x00fefd4c: // Charger power
   {
-    // VEHICLE state:
-    //  [0]: 0x20 = power line connected
-    if ((CAN_BYTE(2) & 0xFF) != 0x00) {
-      //*StdMetrics.ms_v_charge_voltage = (float) (CAN_BYTE(2) & 0xFF); // AC
-      //incoming 230 V
-    } else {
-      //*StdMetrics.ms_v_charge_voltage = (float) 0;
-    }
+    // Bytes 3,2 = "Charger Output Power", 1 W/bit. This is the charger OUTPUT
+    // power (toward the battery); the input (grid) power is not available.
+    StandardMetrics.ms_v_charge_power->SetValue((float)CAN_UINTL(2), Watts);
     break;
   }
 
   case 0x00ff0a4c: // Charger Status
   {
-    StandardMetrics.ms_v_charge_time->SetValue((unsigned int)CAN_UINTL(4));
+    // The charger does not know the remaining charge time: bytes 5,4 used to
+    // feed v.c.time, but for the lithium charger they are the "Charge Current
+    // (Lithium)", 0.1 A/bit (for NiMh they are the rest/end mode minutes).
+    // Published as xvv.c.current.li, v.c.time is no longer set.
+    m_c_current_li->SetValue((float)CAN_UINTL(4) * 0.1f, Amps);
+    // Byte 1: bit 0 = charge active, bits 3:1 = charge mode
+    m_c_active->SetValue((CAN_BYTE(1) & 0x01) != 0);
+    switch ((CAN_BYTE(1) >> 1) & 0x07) {
+      case 0: m_c_mode->SetValue("CP"); break;
+      case 1: m_c_mode->SetValue("CC"); break;
+      case 2: m_c_mode->SetValue("EC"); break;
+      case 3: m_c_mode->SetValue("CP>CC rest"); break;
+      default: m_c_mode->SetValue("unknown"); break;
+    }
+    // Byte 3: battery voltage, filtered over 1 s, 1 V/bit
+    m_c_volt_filt->SetValue((float)CAN_BYTE(3), Volts);
+    break;
+  }
+
+  case 0x00fee14c: // Charger: lifetime / running charge counters, end reasons
+  {
+    // Byte 4: Ah delivered during this charge, 0.25 Ah/bit.
+    float ah = (float)CAN_BYTE(4) * 0.25f;
+    m_c_ah->SetValue(ah, AmpHours);
+    // Energy of the running charge: the Ah increments x the charger voltage
+    // at that moment, integrated (the charger resets its counter at each
+    // new charge). The first value after power-up is only a reference.
+    if (m_ah_last >= 0) {
+      if (ah < m_ah_last) {
+        m_charge_wh = 0;
+      } else if (ah > m_ah_last) {
+        float v = StdMetrics.ms_v_charge_voltage->AsFloat();
+        if (v <= 0) v = m_c_volt_filt->AsFloat();
+        m_charge_wh += (ah - m_ah_last) * v;
+      }
+      StdMetrics.ms_v_charge_kwh->SetValue(m_charge_wh / 1000.0f, kWh);
+    }
+    m_ah_last = ah;
+    // Bytes 6,7: end of charge reasons
+    UpdateChargeEndReason(CAN_BYTE(6), CAN_BYTE(7));
     break;
   }
 
