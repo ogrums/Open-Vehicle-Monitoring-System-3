@@ -51,6 +51,23 @@ void OvmsVehicleVectrixVX1::InitChargeMetrics()
 }
 
 /**
+ * Bike state metrics: xvv.e.* plus standard v.e.headlights
+ */
+void OvmsVehicleVectrixVX1::InitBikeMetrics()
+{
+  m_e_brake_front = MyMetrics.InitBool("xvv.e.brake.front", SM_STALE_MID, false);
+  m_e_brake_rear  = MyMetrics.InitBool("xvv.e.brake.rear", SM_STALE_MID, false);
+  m_e_killswitch  = MyMetrics.InitBool("xvv.e.killswitch", SM_STALE_MID, false);
+  m_e_seat        = MyMetrics.InitBool("xvv.e.seat", SM_STALE_MID, false);
+  m_e_sidestand   = MyMetrics.InitBool("xvv.e.sidestand", SM_STALE_MID, false);
+  m_e_turn_left   = MyMetrics.InitBool("xvv.e.turn.left", SM_STALE_MID, false);
+  m_e_turn_right  = MyMetrics.InitBool("xvv.e.turn.right", SM_STALE_MID, false);
+  m_e_poslight    = MyMetrics.InitBool("xvv.e.poslight", SM_STALE_MID, false);
+  m_e_beam_dipped = MyMetrics.InitBool("xvv.e.beam.dipped", SM_STALE_MID, false);
+  m_e_beam_main   = MyMetrics.InitBool("xvv.e.beam.main", SM_STALE_MID, false);
+}
+
+/**
  * Plain text for a charger end-of-charge code.
  *
  * Two encodings exist in the documentation and cannot be told apart for

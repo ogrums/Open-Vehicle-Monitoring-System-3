@@ -184,6 +184,26 @@ void OvmsVehicleVectrixVX1::IncomingFrameCan1(CAN_frame_t *p_frame) {
     break;
   }
 
+  case 0x00FF0F00: // Instrument cluster telltales (PGN FF0F, SA 0x00)
+  {
+    // 2 bit fields: 00 off, 01 on, 10 flashing, 11 not used. "Active" = on or
+    // flashing (a blinker is on half of the time). The SA/priority of this
+    // frame is assumed to be 0x00FF0F00 like the other ICM frame 0x00F00300.
+    auto active = [](uint8_t v) { return v == 0x01 || v == 0x02; };
+    bool left    = active(CAN_BYTE(0) & 0x03);
+    bool pos     = active((CAN_BYTE(0) >> 2) & 0x03);
+    bool dipped  = active((CAN_BYTE(0) >> 6) & 0x03);
+    bool mainbm  = active(CAN_BYTE(1) & 0x03);
+    bool right   = active((CAN_BYTE(1) >> 4) & 0x03);
+    m_e_turn_left->SetValue(left);
+    m_e_turn_right->SetValue(right);
+    m_e_poslight->SetValue(pos);
+    m_e_beam_dipped->SetValue(dipped);
+    m_e_beam_main->SetValue(mainbm);
+    StandardMetrics.ms_v_env_headlights->SetValue(dipped || mainbm);
+    break;
+  }
+
   case 0x00FEF105: // MC voltage and speed + Power
   {
     // SPEED:
@@ -249,6 +269,19 @@ void OvmsVehicleVectrixVX1::IncomingFrameCan1(CAN_frame_t *p_frame) {
 
   case 0x00F00300: // Gear selector
   {
+    // Switch states, byte 3 (spec PGN F003, ICM): bit 0 front brake lever
+    // (right), bit 2 rear brake lever (left), bit 4 kill switch, bit 5 seat,
+    // bit 6 side stand. Raw bits, polarity as named in the spec / the header
+    // comments (1 = brake applied, kill switch on, seat open, stand down):
+    // to be checked on the bike.
+    if (p_frame->FIR.B.DLC >= 4) {
+      m_e_brake_front->SetValue((CAN_BYTE(3) & 0x01) != 0);
+      m_e_brake_rear->SetValue((CAN_BYTE(3) & 0x04) != 0);
+      m_e_killswitch->SetValue((CAN_BYTE(3) & 0x10) != 0);
+      m_e_seat->SetValue((CAN_BYTE(3) & 0x20) != 0);
+      m_e_sidestand->SetValue((CAN_BYTE(3) & 0x40) != 0);
+    }
+
     // accelerator throttle:
     u = ((((unsigned int)CAN_BYTE(1) & 0xff) << 8) +
          ((unsigned int)CAN_BYTE(0) & 0xff));

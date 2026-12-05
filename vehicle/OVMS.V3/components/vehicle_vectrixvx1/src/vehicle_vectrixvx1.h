@@ -143,6 +143,7 @@ class OvmsVehicleVectrixVX1: public OvmsVehicle
 
   protected:
     void InitChargeMetrics();
+    void InitBikeMetrics();
     void NotifyChargeDone() override;
     static std::string ChargeEndText(uint8_t code);
     void UpdateChargeEndReason(uint8_t cp_cc_code, uint8_t cc_cv_code);
@@ -158,6 +159,18 @@ class OvmsVehicleVectrixVX1: public OvmsVehicle
     OvmsMetricFloat*  m_c_ah;              // xvv.c.ah            FEE14C b4 * 0.25 Ah
     OvmsMetricString* m_c_end_reason;      // xvv.c.end.reason    FEE14C b6/b7
     OvmsMetricString* m_c_end_raw;         // xvv.c.end.raw
+
+    // bike state
+    OvmsMetricBool*   m_e_brake_front;     // xvv.e.brake.front   F003 b3 bit 0
+    OvmsMetricBool*   m_e_brake_rear;      // xvv.e.brake.rear    F003 b3 bit 2
+    OvmsMetricBool*   m_e_killswitch;      // xvv.e.killswitch    F003 b3 bit 4
+    OvmsMetricBool*   m_e_seat;            // xvv.e.seat          F003 b3 bit 5
+    OvmsMetricBool*   m_e_sidestand;       // xvv.e.sidestand     F003 b3 bit 6
+    OvmsMetricBool*   m_e_turn_left;       // xvv.e.turn.left     FF0F00 b0 bits 1:0
+    OvmsMetricBool*   m_e_turn_right;      // xvv.e.turn.right    FF0F00 b1 bits 5:4
+    OvmsMetricBool*   m_e_poslight;        // xvv.e.poslight      FF0F00 b0 bits 3:2
+    OvmsMetricBool*   m_e_beam_dipped;     // xvv.e.beam.dipped   FF0F00 b0 bits 7:6
+    OvmsMetricBool*   m_e_beam_main;       // xvv.e.beam.main     FF0F00 b1 bits 1:0
 
 
   // --------------------------------------------------------------------------
