@@ -115,13 +115,22 @@ void OvmsVehicleVectrixVX1::IncomingFrameCan1(CAN_frame_t *p_frame) {
     //       (-) = battery discharge. Convert A*s -> Ah (/3600) so that
     //       v.b.coulomb.recd [Ah] and v.b.energy.recd [kWh] have the same
     //       scale as the "used" values (they were 3600x too large).
-    // Bytes 4,5 = "Measured Amp Hrs" in 1 Ah/bit (kept as before, unit ok).
+    // Bytes 5,4 = "Measured Amp Hrs", 1 Ah/bit, 15..35 Ah, sent one-shot at
+    // power-up (spec PGN EEE0, SA 0x05): a measured battery capacity, so it
+    // is published as v.b.cac below. The 'used' values further down still
+    // read the same bytes as before (left unchanged, to be reviewed: a
+    // capacity is not an amount of charge used).
     recd = (signed int)CAN_UINT32L(0);
     BusVoltage = CAN_BYTE(6);
     float recd_ah = (float)recd * 0.000032744f / 3600.0f;
     StandardMetrics.ms_v_bat_energy_recd->SetValue(recd_ah * BusVoltage / 1000);
     StandardMetrics.ms_v_bat_energy_used->SetValue((float)CAN_UINTL(4) * BusVoltage / 1000);
     StandardMetrics.ms_v_bat_coulomb_recd->SetValue(recd_ah);
+    {
+      unsigned int cap_ah = CAN_UINTL(4);
+      if (cap_ah != 0 && cap_ah != 0xFFFF)
+        StandardMetrics.ms_v_bat_cac->SetValue((float)cap_ah, AmpHours);
+    }
     StandardMetrics.ms_v_bat_coulomb_used->SetValue((float)CAN_UINTL(4));
     break;
   }
