@@ -74,7 +74,12 @@ void OvmsVehicleVectrixVX1::IncomingFrameCan1(CAN_frame_t *p_frame) {
   {
     // *** ODOMETER ***
     StandardMetrics.ms_v_pos_odometer->SetValue((float)CAN_UINT32L(4) * 0.05);
-    // trip A
+    // Trip A = km driven since the last reset of the trip counter (confirmed
+    // by the owner). Bytes 1,0 (little endian, 16 bit): the spec does not
+    // describe this field; the odometer scale of 0.05 km/bit is assumed. At
+    // 0.05 km/bit the counter wraps at 3276.75 km, which is plausible for a
+    // resettable trip meter. To be checked on the bike (compare with the
+    // instrument cluster trip A).
     StandardMetrics.ms_v_pos_trip->SetValue((float)CAN_UINTL(0) * 0.05);
     break;
   }
@@ -126,13 +131,19 @@ void OvmsVehicleVectrixVX1::IncomingFrameCan1(CAN_frame_t *p_frame) {
 
     // Byte 0 (2 bit fields, 00=off 01=on 10=flashing):
     //   bits 1:0 Ready indicator, bits 3:2 Go indicator, bits 5:4 power enable (key on)
-    // v.e.on = Ready ON and Go ON (previously decoded from the IC clock frame
+    // v.e.on = vehicle ready to move (owner's definition): Ready indicator ON
+    // and Go indicator ON, both steady (01), not flashing (10).
+    // (Go = motor ON. Power enable, bits 5:4, only follows the key and does
+    // not mean the bike can move.) Previously decoded from the IC clock frame
     // 0x18FEE617, where byte 0 is the clock hour, so v.e.on was meaningless).
     bool ready = (CAN_BYTE(0) & 0x03) == 0x01;
     bool go    = ((CAN_BYTE(0) >> 2) & 0x03) == 0x01;
     StandardMetrics.ms_v_env_on->SetValue(ready && go);
 
     StandardMetrics.ms_v_inv_temp->SetValue((int)CAN_BYTE(3));
+    // The spec has no motor temperature. Byte 4 is "CAP1 Temperature" (a
+    // controller capacitor); it is kept in v.m.temp as the closest available
+    // value. All three capacitor temperatures are also exposed as xvv.mc.cap*.
     StandardMetrics.ms_v_mot_temp->SetValue((int)CAN_BYTE(4));
     break;
   }
@@ -195,8 +206,9 @@ void OvmsVehicleVectrixVX1::IncomingFrameCan1(CAN_frame_t *p_frame) {
     u = ((((unsigned int)CAN_BYTE(1) & 0xff) << 8) +
          ((unsigned int)CAN_BYTE(0) & 0xff));
 
-    // Twist grip: 625 = neutral (dead band 620..630),
-    // 625..835 = drive (throttle 0..100%), 625..535 = regen (0..100%).
+    // Twist grip (bounds kept as validated by the owner): 625 = neutral
+    // (dead band 0x026C..0x0276 = 620..630), 625..835 = drive (throttle
+    // 0..100% over 210 counts), 625..535 = regen (0..100% over 90 counts).
     // Signed arithmetic: the former unsigned (625 - u) * -100 wrapped around.
     int pct;
     if (u > 0x0276) {
@@ -316,7 +328,9 @@ void OvmsVehicleVectrixVX1::IncomingFrameCan1(CAN_frame_t *p_frame) {
   case 0x00FEF340: // BMS brick module temperatures
   {
     int k = ((CAN_BYTE(7) & 0xf0) >> 4);
-    int v1 = ((int)(CAN_BYTE(1) & 0xFF));
+    // Cell temperature: signed 8 bit (assumed, to be verified at sub-zero
+    // temperatures; the owner believes it is signed but has not tested it).
+    int v1 = (int)(int8_t)CAN_BYTE(1);
     BmsSetCellTemperature(k, v1);
     // ESP_LOGD(TAG, "BMS %01x %02x", k, v1);
     break;
