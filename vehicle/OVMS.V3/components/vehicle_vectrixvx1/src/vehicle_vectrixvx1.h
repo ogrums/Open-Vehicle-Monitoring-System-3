@@ -64,6 +64,7 @@ class OvmsVehicleVectrixVX1: public OvmsVehicle
   public:
     void IncomingFrameCan1(CAN_frame_t* p_frame);
     void IncomingFrameCan2(CAN_frame_t* p_frame);
+    void UpdateReverseIndicator(uint8_t byte0, bool sa0);
 
   public:
     virtual vehicle_command_t CommandStartBalance();
@@ -115,6 +116,12 @@ class OvmsVehicleVectrixVX1: public OvmsVehicle
     unsigned int vx1_dist = 0;                    // cyclic distance counter in 1/10 m = 10 cm
 
     // Accelerator pedal & kickdown detection:
+
+    // Gear / regen detection (see 0x00F00300 and 0x00FF05xx in vv_can.cpp):
+    bool m_r_active = false;       // "R" indicator ON/flashing (PGN FF05 byte 0 bits 7:6)
+    bool m_r_sa0_seen = false;     // 0x00FF0500 (spec SA) has been received
+    bool m_r_works = false;        // true once "R" has been seen active: then it is trusted alone
+    bool m_regen_active = false;   // regen braking (grip reversed while moving, not reverse gear)
 
     volatile UINT8 vx1_accel_pedal;           // accelerator pedal (running avg for 2 samples = 200 ms)
     volatile UINT8 vx1_kickdown_level;        // kickdown detection & pedal max level

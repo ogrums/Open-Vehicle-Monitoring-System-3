@@ -58,6 +58,22 @@ using namespace std;
 #define CAN_NIB(n) (((n)&1) ? CAN_NIBL((n) >> 1) : CAN_NIBH((n) >> 1))
 
 /**
+ * "R" indicator (reverse): 2 bit field, 00 off / 01 on / 10 flashing / 11 n.u.
+ */
+void OvmsVehicleVectrixVX1::UpdateReverseIndicator(uint8_t byte0, bool sa0) {
+  // If the SA 0x00 frame is present, it is the only source (otherwise the
+  // same bits of 0x00FF0505 would overwrite it every 100 ms).
+  if (sa0)
+    m_r_sa0_seen = true;
+  else if (m_r_sa0_seen)
+    return;
+  uint8_t r = (byte0 >> 6) & 0x03;
+  m_r_active = (r == 0x01 || r == 0x02);
+  if (m_r_active)
+    m_r_works = true;
+}
+
+/**
  * Asynchronous CAN RX handler
  */
 
@@ -140,11 +156,22 @@ void OvmsVehicleVectrixVX1::IncomingFrameCan1(CAN_frame_t *p_frame) {
     bool go    = ((CAN_BYTE(0) >> 2) & 0x03) == 0x01;
     StandardMetrics.ms_v_env_on->SetValue(ready && go);
 
+    // "R" reverse indicator: bits 7:6 of byte 0 (on or flashing). The spec
+    // lists it under SA 0x00 (0x00FF0500, handled below); it is also read
+    // here in case the controller (SA 0x05) sends it in the same byte.
+    UpdateReverseIndicator(CAN_BYTE(0), false);
+
     StandardMetrics.ms_v_inv_temp->SetValue((int)CAN_BYTE(3));
     // The spec has no motor temperature. Byte 4 is "CAP1 Temperature" (a
     // controller capacitor); it is kept in v.m.temp as the closest available
     // value. All three capacitor temperatures are also exposed as xvv.mc.cap*.
     StandardMetrics.ms_v_mot_temp->SetValue((int)CAN_BYTE(4));
+    break;
+  }
+
+  case 0x00FF0500: // "R" reverse indicator (spec: SA 0x00)
+  {
+    UpdateReverseIndicator(CAN_BYTE(0), true);
     break;
   }
 
@@ -165,8 +192,19 @@ void OvmsVehicleVectrixVX1::IncomingFrameCan1(CAN_frame_t *p_frame) {
 
       // StandardMetrics.ms_v_bat_temp->SetValue((float)((((int)CAN_BYTE(7)&0x07)<<8)+CAN_BYTE(6))/10);
     }
-    //CURRENT & POWER:
-     StandardMetrics.ms_v_bat_current->SetValue((float)(CAN_BYTE(7)*0.488));
+    // CURRENT & POWER:
+    // The current byte is unsigned (0.488 A/bit). Owner's hypothesis for the
+    // sign: it depends on the twist grip position, i.e. regen braking
+    // (grip reversed while moving, throttle = 0) = current into the battery.
+    // OVMS convention: v.b.current / v.b.power are positive when the battery
+    // is delivering power (output), negative when charging/regenerating.
+    // To be checked on the bike (the sign of the "Amp Seconds" in 0x00EEE005
+    // could be used as a cross-check).
+    float bus_a = (float)(CAN_BYTE(7) * 0.488);
+    if (m_regen_active)
+      bus_a = -bus_a;
+    StandardMetrics.ms_v_bat_current->SetValue(bus_a);
+    StandardMetrics.ms_v_bat_power->SetValue(bus_a * (float)CAN_BYTE(6) / 1000.0f); // kW
     break;
   }
 
@@ -210,26 +248,48 @@ void OvmsVehicleVectrixVX1::IncomingFrameCan1(CAN_frame_t *p_frame) {
     // (dead band 0x026C..0x0276 = 620..630), 625..835 = drive (throttle
     // 0..100% over 210 counts), 625..535 = regen (0..100% over 90 counts).
     // Signed arithmetic: the former unsigned (625 - u) * -100 wrapped around.
+    //
+    // Owner's description of the grip:
+    //  - at standstill, reversing the grip engages reverse gear;
+    //  - while riding forward, reversing the grip is regenerative braking.
+    // So the "reversed grip" range means reverse gear only if the "R"
+    // indicator is lit, or - as long as the "R" indicator has never been seen
+    // lit (SA of that signal is ambiguous in the spec: 0x00 or 0x05) - when
+    // the bike is (almost) at standstill. Regen never sets gear = -1.
+    bool speed_low = vx1_speed < 256; // < 1 km/h (speed unit: 1/256 km/h)
     int pct;
+    bool regen = false;
     if (u > 0x0276) {
       pct = ((int)u - 625) * 100 / 210;
       if (pct > 100) pct = 100;
-      *StdMetrics.ms_v_env_gear = (int)1;
+      *StdMetrics.ms_v_env_gear = (int)(m_r_active ? -1 : 1);
       *StdMetrics.ms_v_env_throttle = (float)pct;
       *StdMetrics.ms_v_env_footbrake = (float)0;
     } else if (u < 0x026C) {
       pct = (625 - (int)u) * 100 / 90;
       if (pct > 100) pct = 100;
-      *StdMetrics.ms_v_env_gear = (int)-1;
-      *StdMetrics.ms_v_env_footbrake = (float)pct;
-      *StdMetrics.ms_v_env_throttle = (float)0;
+      bool reverse = m_r_active || (!m_r_works && speed_low);
+      if (reverse) {
+        // reverse gear: the reversed grip is the (reverse) throttle
+        *StdMetrics.ms_v_env_gear = (int)-1;
+        *StdMetrics.ms_v_env_throttle = (float)pct;
+        *StdMetrics.ms_v_env_footbrake = (float)0;
+      } else {
+        // regenerative braking while moving forward: gear stays "forward"
+        regen = true;
+        *StdMetrics.ms_v_env_gear = (int)1;
+        *StdMetrics.ms_v_env_footbrake = (float)pct;
+        *StdMetrics.ms_v_env_throttle = (float)0;
+      }
     } else {
       // Neutral Throttle position between 620 and 630
       pct = 0;
-      *StdMetrics.ms_v_env_gear = (int)0;
+      *StdMetrics.ms_v_env_gear = (int)(m_r_active ? -1 : 0);
       *StdMetrics.ms_v_env_throttle = (float)0;
       *StdMetrics.ms_v_env_footbrake = (float)0;
     }
+    m_regen_active = regen;
+    StdMetrics.ms_v_env_regenbrake->SetValue(regen);
 
     // vx1_accel_pedal / vx1_kickdown_level are UINT8: store the percentage
     // (the raw 10 bit value was truncated before)
