@@ -173,8 +173,11 @@ void OvmsVehicleVectrixVX1::IncomingFrameCan1(CAN_frame_t *p_frame) {
     StandardMetrics.ms_v_inv_temp->SetValue((int)CAN_BYTE(3));
     // The spec has no motor temperature. Byte 4 is "CAP1 Temperature" (a
     // controller capacitor); it is kept in v.m.temp as the closest available
-    // value. All three capacitor temperatures are also exposed as xvv.mc.cap*.
+    // value. All three capacitor temperatures are also exposed as xvv.mc.cap1..3.
     StandardMetrics.ms_v_mot_temp->SetValue((int)CAN_BYTE(4));
+    m_mc_cap1->SetValue((int)CAN_BYTE(4), Celcius);
+    m_mc_cap2->SetValue((int)CAN_BYTE(5), Celcius);
+    m_mc_cap3->SetValue((int)CAN_BYTE(6), Celcius);
     break;
   }
 
@@ -221,6 +224,9 @@ void OvmsVehicleVectrixVX1::IncomingFrameCan1(CAN_frame_t *p_frame) {
 
       // StandardMetrics.ms_v_bat_temp->SetValue((float)((((int)CAN_BYTE(7)&0x07)<<8)+CAN_BYTE(6))/10);
     }
+    // Phase current (bytes 5,4, 0.478 A/bit, unsigned)
+    m_mc_phase_a->SetValue((float)CAN_UINTL(4) * 0.478f, Amps);
+
     // CURRENT & POWER:
     // The current byte is unsigned (0.488 A/bit). Owner's hypothesis for the
     // sign: it depends on the twist grip position, i.e. regen braking
@@ -234,6 +240,26 @@ void OvmsVehicleVectrixVX1::IncomingFrameCan1(CAN_frame_t *p_frame) {
       bus_a = -bus_a;
     StandardMetrics.ms_v_bat_current->SetValue(bus_a);
     StandardMetrics.ms_v_bat_power->SetValue(bus_a * (float)CAN_BYTE(6) / 1000.0f); // kW
+    break;
+  }
+
+  case 0x00FEF505: // Motor controller limits / torque factors (PGN FEF5, 1 s)
+  {
+    // Byte 0: max bus current (1 A/bit, reduced as the cell voltage reaches
+    // its minimum). Bytes 1..4: torque factors for hot battery / motor / cap
+    // / heatsink, bytes 5: overall torque factor = the lowest of them; all
+    // 0..64 = 0..100 %. Bytes 7,6: max phase current, 0.478 A/bit.
+    const float pct = 100.0f / 64.0f;
+    float tf = (float)CAN_BYTE(5) * pct;
+    m_mc_bus_max_a->SetValue((float)CAN_BYTE(0), Amps);
+    m_mc_tf_batt->SetValue((float)CAN_BYTE(1) * pct, Percentage);
+    m_mc_tf_motor->SetValue((float)CAN_BYTE(2) * pct, Percentage);
+    m_mc_tf_cap->SetValue((float)CAN_BYTE(3) * pct, Percentage);
+    m_mc_tf_heatsink->SetValue((float)CAN_BYTE(4) * pct, Percentage);
+    m_mc_tf->SetValue(tf, Percentage);
+    m_mc_phase_max_a->SetValue((float)CAN_UINTL(6) * 0.478f, Amps);
+    // torque is scaled by this factor: below 100 % the torque is limited
+    m_mc_derating->SetValue(tf < 99.0f);
     break;
   }
 

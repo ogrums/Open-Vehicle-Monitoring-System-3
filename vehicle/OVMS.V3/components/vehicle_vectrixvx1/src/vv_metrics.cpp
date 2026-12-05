@@ -68,6 +68,25 @@ void OvmsVehicleVectrixVX1::InitBikeMetrics()
 }
 
 /**
+ * Motor controller metrics: xvv.mc.*
+ */
+void OvmsVehicleVectrixVX1::InitControllerMetrics()
+{
+  m_mc_cap1        = MyMetrics.InitInt("xvv.mc.cap1", SM_STALE_MID, 0, Celcius);
+  m_mc_cap2        = MyMetrics.InitInt("xvv.mc.cap2", SM_STALE_MID, 0, Celcius);
+  m_mc_cap3        = MyMetrics.InitInt("xvv.mc.cap3", SM_STALE_MID, 0, Celcius);
+  m_mc_phase_a     = MyMetrics.InitFloat("xvv.mc.phase.current", SM_STALE_MID, 0, Amps);
+  m_mc_phase_max_a = MyMetrics.InitFloat("xvv.mc.phase.max", SM_STALE_MID, 0, Amps);
+  m_mc_bus_max_a   = MyMetrics.InitFloat("xvv.mc.bus.max", SM_STALE_MID, 0, Amps);
+  m_mc_tf          = MyMetrics.InitFloat("xvv.mc.torque.factor", SM_STALE_MID, 0, Percentage);
+  m_mc_tf_batt     = MyMetrics.InitFloat("xvv.mc.torque.factor.batt", SM_STALE_MID, 0, Percentage);
+  m_mc_tf_motor    = MyMetrics.InitFloat("xvv.mc.torque.factor.motor", SM_STALE_MID, 0, Percentage);
+  m_mc_tf_cap      = MyMetrics.InitFloat("xvv.mc.torque.factor.cap", SM_STALE_MID, 0, Percentage);
+  m_mc_tf_heatsink = MyMetrics.InitFloat("xvv.mc.torque.factor.heatsink", SM_STALE_MID, 0, Percentage);
+  m_mc_derating    = MyMetrics.InitBool("xvv.mc.derating", SM_STALE_MID, false);
+}
+
+/**
  * Plain text for a charger end-of-charge code.
  *
  * Two encodings exist in the documentation and cannot be told apart for

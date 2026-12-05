@@ -144,6 +144,7 @@ class OvmsVehicleVectrixVX1: public OvmsVehicle
   protected:
     void InitChargeMetrics();
     void InitBikeMetrics();
+    void InitControllerMetrics();
     void NotifyChargeDone() override;
     static std::string ChargeEndText(uint8_t code);
     void UpdateChargeEndReason(uint8_t cp_cc_code, uint8_t cc_cv_code);
@@ -171,6 +172,20 @@ class OvmsVehicleVectrixVX1: public OvmsVehicle
     OvmsMetricBool*   m_e_poslight;        // xvv.e.poslight      FF0F00 b0 bits 3:2
     OvmsMetricBool*   m_e_beam_dipped;     // xvv.e.beam.dipped   FF0F00 b0 bits 7:6
     OvmsMetricBool*   m_e_beam_main;       // xvv.e.beam.main     FF0F00 b1 bits 1:0
+
+    // controller
+    OvmsMetricInt*    m_mc_cap1;           // xvv.mc.cap1         FF05 b4 degC
+    OvmsMetricInt*    m_mc_cap2;           // xvv.mc.cap2         FF05 b5 degC
+    OvmsMetricInt*    m_mc_cap3;           // xvv.mc.cap3         FF05 b6 degC
+    OvmsMetricFloat*  m_mc_phase_a;        // xvv.mc.phase.current FEF1 b5:4 * 0.478 A
+    OvmsMetricFloat*  m_mc_phase_max_a;    // xvv.mc.phase.max    FEF5 b7:6 * 0.478 A
+    OvmsMetricFloat*  m_mc_bus_max_a;      // xvv.mc.bus.max      FEF5 b0 A
+    OvmsMetricFloat*  m_mc_tf;             // xvv.mc.torque.factor        FEF5 b5 * 100/64 %
+    OvmsMetricFloat*  m_mc_tf_batt;        // xvv.mc.torque.factor.batt   FEF5 b1
+    OvmsMetricFloat*  m_mc_tf_motor;       // xvv.mc.torque.factor.motor  FEF5 b2
+    OvmsMetricFloat*  m_mc_tf_cap;         // xvv.mc.torque.factor.cap    FEF5 b3
+    OvmsMetricFloat*  m_mc_tf_heatsink;    // xvv.mc.torque.factor.heatsink FEF5 b4
+    OvmsMetricBool*   m_mc_derating;       // xvv.mc.derating     torque factor < 100 %
 
 
   // --------------------------------------------------------------------------
