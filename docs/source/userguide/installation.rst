@@ -16,11 +16,14 @@ Pre-Installation Steps
 Prior to installation, please make sure you have the following available:
 
 #. The OVMS v3 module in it's enclosure.
+#. A `Hologram <https://hologram.io>`_ (or other suitable) SIM card.
 #. A micro-usb cable suitable for connecting to your computer.
 #. A laptop or desktop computer (if necessary).
 #. A cable suitable for connecting to your vehicle.
 #. A GSM antenna (if you are using the cellular option).
 #. A GPS antenna (if your vehicle type requires one).
+
+
 
 You should also have ready access to this User Guide, and wifi connectivity to the Internet.
 
@@ -33,6 +36,18 @@ Powering the module
 ^^^^^^^^^^^^^^^^^^^
 
 If you intend to configure the module on your desk before connecting it to the vehicle, make sure your USB port delivers power (around 500mA, depending on modem and wifi activity). We recommend using a USB hub with a separate power supply or a direct port of your laptop / PC.
+
+.. warning::
+  **The v3.3 LTE Modem (SIMCOM 7600G) may not be able to connect or not power up at all
+  when powered from USB, even with a powered USB hub.**
+  
+  If you cannot get the cellular connection to work on your desk, try powering from your
+  car's OBD port first.
+  
+  Another option is adding a 12V supply on your desk, e.g. using a standard RC 3S LiPo battery
+  (connect 12V/+ to OBD pin 16 and GND/- to OBD pin 4). You can connect USB and OBD/12V supply
+  simultaneously, be aware the module will boot as soon as any power source is present.
+
 
 ^^^^^^^^^^^^^^^^^^^
 OVMS Server account
@@ -59,7 +74,7 @@ As this is insecure, you should take care not to leave the module running unconf
 
 Using your laptop/tablet/phone, establish a wifi connection to the module. You should see an IP address in the range 192.168.4.x allocated, with a gateway at 192.168.4.1.
 
-Note: Some smartphones (e.g Android) require mobile data to be switched off to use a WiFi connection without a interent connectivity. 
+Note: Some smartphones (e.g Android) require mobile data to be switched off to use a WiFi connection without a internet connectivity.
 
 Launch your web browser, and connect as follows:
 
@@ -88,6 +103,8 @@ Manual configuration
 ^^^^^^^^^^^^^^^^^^^^
 
 After finishing the wizard or if you prefer to do a manual setup, the configuration menus will provide single pages for each module function. These also contain advanced options for the features, so it's worth having a look.
+
+.. _installation-vehicle-configuration:
 
 ^^^^^^^^^^^^^^^^^^^^^
 Vehicle Configuration
@@ -146,9 +163,7 @@ OVMS v3 has a number of networking options to choose from. You can either use th
 GSM SIM Activation (Hologram)
 -----------------------------
 
-OVMS has partnered with Hologram and to provide a Hologram GSM SIM pre-installed in every OVMS kit purchased from our partners in Europe and USA. For modules purchased from China, we recommend you purchase a Hologram SIM directly from the hologram.io store (also available on Amazon). In addition, Hologram have provided OVMS a coupon code valid for US$5 off data usage:
-
-Hologram Coupon Code: **OVMS**
+OVMS recommends Hologram SIM cards and service, although note that any compatible 2G/3G/4G SIM card and service should work, and the use of Hologram is not required.
 
 To activate your Hologram SIM, register at https://dashboard.hologram.io/, then invoke "Activate SIM" in the dashboard.
 
@@ -251,6 +266,35 @@ triggered if the voltage drops below 11.0V. This is suitable for standard lead-a
 If you've got another chemistry, change the values accordingly.
 
 
+^^^^^^^^^^^^^^^^^
+Shutdown / Reboot
+^^^^^^^^^^^^^^^^^
+
+You can set a voltage level to trigger a system shutdown. The module will close all connections,
+shutdown all components and enter deep sleep mode to achieve minimal power consumption. It will
+then wait for the voltage level to recover above the configured minimum wakeup voltage before
+doing a reboot.
+
+On most vehicles, this can also be used to automatically shutdown the module when the vehicle
+isn't operated (driven or charged), as the 12V level normally is above 13V when the vehicle is
+in an operational state, and drops to below 13V when the vehicle is switched off.
+
+The shutdown condition is checked once per minute. You can configure a minimum delay for the actual
+shutdown to be done, default is 2 minutes (= 3 consecutive tests = 2-3 minutes).
+
+To test for a recovered 12V level, the module needs to do short wakeups of ~3 seconds (only CPU,
+no components). This is by default done every 60 seconds. If you use the auto shutdown to follow
+the vehicle operational state, consider lowering this to e.g. 15 seconds to get a quick detection
+of the vehicle being switched on.
+
+Configuration can be done via the web UI or by these config variables::
+
+  config set vehicle 12v.shutdown <voltage>
+  config set vehicle 12v.shutdown_delay <minutes>
+  config set vehicle 12v.wakeup <voltage>
+  config set vehicle 12v.wakeup_interval <seconds>
+
+
 ^^^^^^^^^^^^^^^
 Related Metrics
 ^^^^^^^^^^^^^^^
@@ -274,6 +318,25 @@ Event                               Data      Purpose
 =================================== ========= =======
 vehicle.alert.12v.on                          12V system voltage is below alert threshold
 vehicle.alert.12v.off                         12V system voltage has recovered
+vehicle.alert.12v.low                         12V shutdown voltage level detected
+vehicle.alert.12v.operational                 12V recovered above shutdown level
+vehicle.alert.12v.shutdown                    12V shutdown threshold reached, entering deep sleep
 vehicle.charge.12v.start                      Vehicle 12V battery is charging
 vehicle.charge.12v.stop                       Vehicle 12V battery has stopped charging
 =================================== ========= =======
+
+See :doc:`scripting` on how to attach custom scripts to events.
+
+^^^^^^^^^^^^^^^^^^^^^
+Related Notifications
+^^^^^^^^^^^^^^^^^^^^^
+
+======= =========================== ================================================================
+Type    Subtype                     Purpose / Content
+======= =========================== ================================================================
+alert   batt.12v.alert              12V Battery critical
+alert   batt.12v.recovered          12V Battery restored
+alert   batt.12v.shutdown           System shutdown (deep sleep) due to low 12V battery level
+======= =========================== ================================================================
+
+See :doc:`notifications` on how to filter/suppress notifications.

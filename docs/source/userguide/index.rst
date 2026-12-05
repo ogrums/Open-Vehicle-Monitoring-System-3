@@ -10,6 +10,7 @@ User Guide
    components
    installation
    console
+   webui
    logging
    configuration
    wifi
@@ -22,9 +23,12 @@ User Guide
    notifications
    time
    ssltls
+   commands
    scripting
    factory
+   partitioning
    ecu
    egpio
    tpms
    kline
+   homeassistant

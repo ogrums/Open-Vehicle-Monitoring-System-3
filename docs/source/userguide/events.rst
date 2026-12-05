@@ -54,10 +54,13 @@ clock.dayN                                    Per-day local time, day N (0=Sun, 
 config.changed                                Configuration has changed
 config.mounted                                Configuration is mounted and available
 config.unmounted                              Configuration is unmounted and unavailable
+config.restore                                Configuration is about to be restored from a backup
 egpio.input.<port>.<state>                    EGPIO input port change (port=0…9, state=high/low)
 egpio.output.<port>.<state>                   EGPIO output port change (port=0…9, state=high/low)
 gps.lock.acquired                             GPS lock has been acquired
 gps.lock.lost                                 GPS lock has been lost
+gps.sq.bad                                    GPS position is now unreliable
+gps.sq.good                                   GPS position is now reliable
 housekeeping.init                             Housekeeping has initialised
 location.alert.flatbed.moved                  GPS movement of parked vehicle detected
 location.enter.<name>               <name>    The specified geolocation has been entered
@@ -75,6 +78,12 @@ network.wifi.down                             WIFI network is down
 network.wifi.sta.bad                          WIFI client has bad signal level
 network.wifi.sta.good                         WIFI client has good signal level
 network.wifi.up                               WIFI network is up
+notify.<type>.<subtype>                       An info / alert / error notification is sent
+obd2ecu.start                                 Called after the OBD2ECU process is started.
+obd2ecu.stop                                  Called before the OBD2ECU process is stopped.
+ota.flash.starting                            Signaled before OTA flash begins
+ota.flash.done                                Signaled after OTA flash succeeded
+ota.flash.abort                               Signaled when OTA flash was aborted/failed
 retools.cleared.all                           RE frame log has been cleared
 retools.cleared.changed                       RE frame change flags cleared
 retools.cleared.discovered                    RE frame discovery flags cleared
@@ -108,9 +117,13 @@ server.v3.waitnetwork                         V3 server connection is waiting fo
 server.v3.waitreconnect                       V3 server is pausing before re-connection
 server.web.socket.closed            <cnt>     Web server lost a websocket client
 server.web.socket.opened            <cnt>     Web server has a new websocket client
+system.heap.corrupted                         Heap memory corruption has been detected (reboot advised)
 system.modem.down                             Modem has been disconnected
 system.modem.gotgps                           Modem GPS has obtained lock
 system.modem.gotip                            Modem received IP address from DATA
+system.modem.gpsstart                         Modem GPS has started
+system.modem.gpsstop                          Modem GPS has stopped
+system.modem.installed                        Modem type has been identified, driver installed
 system.modem.lostgps                          Modem GPS has lost lock
 system.modem.muxstart                         Modem MUX has started
 system.modem.netdeepsleep                     Modem is deep sleeping DATA network
@@ -121,6 +134,7 @@ system.modem.netstart                         Modem is starting DATA network
 system.modem.netwait                          Modem is pausing before starting DATA
 system.modem.poweredon                        Modem is powered on
 system.modem.poweringon                       Modem is powering on
+system.modem.received.sms           <sms>     An SMS message has been received
 system.modem.received.ussd          <ussd>    A USSD message has been received
 system.modem.stop                             Modem has been shut down
 system.shutdown                               System has been shut down
@@ -149,11 +163,21 @@ vehicle.alarm.off                             Vehicle alarm has been disarmed
 vehicle.alarm.on                              Vehicle alarm has been armed
 vehicle.alert.12v.off                         12V system voltage has recovered
 vehicle.alert.12v.on                          12V system voltage is below alert threshold
+vehicle.alert.12v.low                         12V shutdown voltage level detected
+vehicle.alert.12v.operational                 12V recovered above shutdown level
+vehicle.alert.12v.shutdown                    12V shutdown threshold reached, entering deep sleep
 vehicle.alert.bms                             BMS cell/pack volts/temps exceeded thresholds
 vehicle.asleep                                Vehicle systems are asleep
 vehicle.awake                                 Vehicle systems are awake
 vehicle.aux.12v.on                            Vehicle 12V auxiliary system is on (base system awake)
 vehicle.aux.12v.off                           Vehicle 12V auxiliary system is off
+vehicle.aux.12v.normal                        Vehicle 12V auxiliary system changed to normal voltage range
+vehicle.aux.12v.charging                      Vehicle 12V auxiliary system changed to charging voltage range
+vehicle.aux.12v.blip                          Vehicle 12V auxiliary system has spiked from normal voltage range
+vehicle.aux.12v.dip                           Vehicle 12V auxiliary system has dipped from normal voltage range
+vehicle.aux.12v.charging.blip                 Vehicle 12V auxiliary system has spiked from charging voltage range
+vehicle.aux.12v.charging.dip                  Vehicle 12V auxiliary system has dipped from charging voltage range
+vehicle.aux.12v.low                           Vehicle 12V auxiliary system is in low-voltage range
 vehicle.charge.12v.start                      Vehicle 12V battery is charging
 vehicle.charge.12v.stop                       Vehicle 12V battery has stopped charging
 vehicle.charge.finished                       Vehicle charge has completed normally
@@ -166,6 +190,19 @@ vehicle.charge.state                <state>   Vehicle charge state has changed
 vehicle.charge.stop                           Vehicle has stopped charging
 vehicle.charge.timermode.off                  Vehicle charge timer mode has been switched off
 vehicle.charge.timermode.on                   Vehicle charge timer mode has been switched on
+vehicle.charge.type                 <type>    Vehicle charge connection type has changed (e.g. ccs/type2/…)
+vehicle.drivemode.<n>                         Vehicle drivemode has been set to profile <n> (vehicle specific)
+vehicle.gear.forward                          Vehicle has been put in forward gear
+vehicle.gear.neutral                          Vehicle has been put in neutral gear
+vehicle.gear.reverse                          Vehicle has been put in reverse gear
+vehicle.gen.pilot.off                         Vehicle generator pilot signal gone
+vehicle.gen.pilot.on                          Vehicle generator pilot signal present
+vehicle.gen.start                             Vehicle generator power delivery started
+vehicle.gen.state                   <state>   Vehicle generator state has changed
+vehicle.gen.stop                              Vehicle generator power delivery stopped
+vehicle.gen.timermode.on                      Vehicle generator timer has been enabled
+vehicle.gen.timermode.off                     Vehicle generator timer has been disabled
+vehicle.gen.type                    <type>    Vehicle generator connection type has changed
 vehicle.headlights.off                        Vehicle headlights are off
 vehicle.headlights.on                         Vehicle headlights are on
 vehicle.locked                                Vehicle has been locked

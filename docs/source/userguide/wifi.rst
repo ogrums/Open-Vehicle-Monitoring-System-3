@@ -18,7 +18,7 @@ Client & Access Point Modes
 
 The OVMS WiFi network can be configured as a client (connecting to existing WiFi networks) and/or 
 access point (providing it's own private WiFi network). Both modes can be run simultaneously, which 
-is the recommended default. That way, you can always connect to your module via WiFi.
+is the recommended default for beginners. That way, you can always connect to your module via WiFi.
 
 ::
 
@@ -38,12 +38,12 @@ is the recommended default. That way, you can always connect to your module via 
     AP Stations: 0
 
 
-In **client mode**, the module can connect to a fixed network, or automatically scan all channels for
-known networks to connect to ("scanning mode"). Scanning mode is configured by enabling client mode
-without a specific client SSID.
+In **client mode**, the module will connect to an existing newtork (Access Point) as a client.
+Multiple APs can be registered, in this case the module will continuously monitor the signal quality,
+and be able to switch AP if the signal quality is too low.
 
 The module will normally receive an IP address, gateway and DNS from the WiFi access point by DHCP. 
-See below on how to connect with a manual static IP setup.
+See below `Static IP / SSID Configuration`_ on how to connect with a manual static IP setup.
 
 In **access point mode**, the module provides access for other WiFi devices on a private network
 with the IP subnet ``192.168.4.0/24``. The module's IP address on this network is ``192.168.4.1``.
@@ -59,6 +59,34 @@ configure your default mode and networks.
   limitations. If you need this, consider installing a dedicated mobile hotspot and using that one 
   via WiFi instead of the modem for the module's internet access (you won't need the modem in this 
   setup).
+
+
+.. toctree::
+   :maxdepth: 1
+   :caption: More details:
+
+   wifi/client
+   wifi/access-point
+
+
+^^^^^^^^^^^^^^^^^
+WiFi Mode Caveats
+^^^^^^^^^^^^^^^^^
+
+Running the WiFi system in "**Access point + client mode**" (``apclient`` mode)
+has an effect on the available bandwidth/speed (as the AP network needs to use
+the same channel) and **may reduce the signal strength** seen from other WiFi
+networks for the client role by around **5-8 dBm**.
+
+The access point mode of the module also implies an **additional power consumption of ~300 mW**,
+while the client mode alone only accounts for ~20 mW.
+
+So, once you no longer need the module's access point to access the module via ``192.168.4.1``,
+it is recommended to switch the WiFi mode to **client mode only**, to maximize WiFi connectivity
+and minimize power consumption.
+
+If you need the AP mode only for certain situations (e.g. some locations only), consider
+using scripts to dynamically switch the WiFi mode as needed.
 
 
 ---------------------
@@ -114,6 +142,17 @@ Too high values may result in connection drops on the AP network of the module.
 WiFi Signal Quality
 -------------------
 
+.. note:: **For best performance you'll need a signal level of -85 dBm or higher.**
+  
+  - Open the web status page, the Wifi signal level can be monitored in the "Live" box.
+  
+  - Try moving / turning / tilting your router -- centimeters can make a huge difference.
+    After each move step back from the router and watch how the signal develops.
+  
+  - Try switching to another Wifi channel (router configuration).
+  
+  - Try adding a repeater half way from the router to the car.
+
 The module monitors the WiFi client signal quality and drops a WiFi connection (switches to modem
 if available) if it becomes too bad. The WiFi connection will be kept active and monitored, and as 
 the signal recovers, the module will automatically reconnect to the AP.
@@ -121,7 +160,8 @@ the signal recovers, the module will automatically reconnect to the AP.
 The default threshold is to stop using the connection if it drops below -89 dBm. A connection is 
 assumed to be usable if the signal is above -87 dBm.
 
-Depending on your WiFi environment, the WiFi connection may still be usable at lower signal levels.
+Depending on your WiFi environment, the WiFi connection **may** still be usable at lower signal levels,
+but it **normally** will need stable levels above -87 dBm.
 
 To tweak the thresholds, use the web UI WiFi configuration or change the following configuration
 variables::
@@ -145,6 +185,11 @@ to true, either using the web UI or by doing::
   OVMS# config set network wifi.bad.reconnect yes
 
 With this, the module will perform a full WiFi reconnect cycle as soon as the signal becomes bad.
+
+This is meant for the car moving between cells of your mesh network, e.g. if the first cell
+is checked in at your gate, but a much better cell becomes available in your garage / car port.
+It **should not be enabled** if your Wifi signal is generally poor, as that will cause many
+disconnects & reconnects.
 
 
 ------------------------------
@@ -174,9 +219,27 @@ third argument to the ``wifi mode apclient`` command::
 This currently needs manual activation by command. Hint: use a script, for example bound to a 
 location.
 
-------------------------------
+
+------------------
+Open Wifi Networks
+------------------
+
+To connect to an open (password-less) WiFi network, set ``-`` (dash) or ``OPEN`` as the WiFi password.
+
+Open WiFi networks may require authorization by the MAC address of the client. If you need to 
+use a custom MAC address instead of the module's default (hardware) MAC to access a Wifi network, 
+you can spoof any MAC address per SSID by::
+
+  OVMS# config set wifi.ssid "<ssid>.ovms.mac" "<bssid>"
+
+Set the ``bssid`` in standard hexadecimal 6-byte MAC address notation, i.e. ``xx:xx:xx:xx:xx:xx``. 
+The WiFi driver falls back to the module's hardware MAC if the syntax doesn't match.
+
+
+--------------------------
 AP Bandwidth Configuration
-------------------------------
+--------------------------
+
 In normal operation, the default AP bandwidth is set to 20Mhz to reduce interference and improve the signal quality. If a wider 40Mhz
 bandwidth is preferred, eg for high throughput logging, set the network configuration ``wifi.ap.bw`` with the command::
  

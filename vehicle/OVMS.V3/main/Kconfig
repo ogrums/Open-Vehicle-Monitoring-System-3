@@ -34,12 +34,39 @@ config OVMS_HW_BASE_3_1
     help
         Select this: OVMS base production hardware v3.1
 
+
 endchoice # OVMS_HW_MODEL
+
+choice OVMS_HW_SELECT_GPIO_MAP
+    prompt "Choose GPIO Mapping "
+        default OVMS_HW_DEFAULT_GPIO_MAP
+        help
+                OVMS_HW_DEFAULT_GPIO_MAP                Default GPIO assignment of OVMS module
+                OVMS_HW_REMAP_GPIO                      Alternative GPIO mapping
+
+config OVMS_HW_DEFAULT_GPIO_MAP
+    bool "Default OVMS module GPIO Mapping"
+    help
+        Select this for the default OVMS module
+
+config OVMS_HW_REMAP_GPIO
+    bool "Enable alternative OVMS modules/GPIO Mapping"
+    help
+        Select this: Enable alternative mapping of ESP32 GPIOs
+
+endchoice # OVMS_HW_SELECT_GPIO_MAP
+
+config OVMS_GPIO_MAP_FILE
+    string "File with GPIO mapping: "
+    default NONE
+    depends on OVMS_HW_REMAP_GPIO
+    help
+        The GPIO mapping will be included in ovms_peripheral from the selected file 
 
 config OVMS_HW_SPIMEM_AGGRESSIVE
     bool "Aggressively use SPI RAM (rather than internal RAM)"
     default y
-    depends on OVMS && OVMS_HW_BASE_3_1
+    depends on OVMS && OVMS_HW_BASE_3_1 
     help
         Enable to aggressively allocate from SPI RAM (rather than internal RAM).
 
@@ -63,10 +90,14 @@ config OVMS_HW_ASYNC_QUEUE_SIZE
 
 config OVMS_HW_EVENT_QUEUE_SIZE
     int "EVENT queue size"
-    default 20
+    range 80 200
+    default 100
     depends on OVMS
     help
-        The size of the EVENT queue.
+        The size of the EVENT job queue. Att: this needs to be large enough to
+        allow all event registrations during boot and all deregistrations during
+        shutdown. If too small, the system will not be able to boot/reboot,
+        aborting with a "queue overflow" log entry.
 
 config OVMS_HW_NETMANAGER_QUEUE_SIZE
     int "NETMANAGER queue size"
@@ -89,38 +120,38 @@ config OVMS_HW_CAN_TX_QUEUE_SIZE
     help
         The size of the CAN bus TX queue.
 
-config OVMS_HW_MODEM_BUFFER_SIZE
+config OVMS_HW_CELLULAR_MODEM_BUFFER_SIZE
     int "MODEM buffer size"
     default 1024
-    depends on OVMS && OVMS_COMP_MODEM
+    depends on OVMS && OVMS_COMP_CELLULAR
     help
-        The size of the buffer used for the modem.
+        The size of the buffer used for the cellular modem.
 
-config OVMS_HW_MODEM_UART_SIZE
+config OVMS_HW_CELLULAR_MODEM_UART_SIZE
     int "MODEM UART driver buffer size"
     default 2048
-    depends on OVMS && OVMS_COMP_MODEM
+    depends on OVMS && OVMS_COMP_CELLULAR
     help
-        The size of the UART driver buffers used for the modem.
+        The size of the UART driver buffers used for the cellular modem.
 
-config OVMS_HW_MODEM_MUXCHANNEL_SIZE
+config OVMS_HW_CELLULAR_MODEM_MUXCHANNEL_SIZE
     int "MODEM MUX channels buffer size"
     default 2048
-    depends on OVMS && OVMS_COMP_MODEM
+    depends on OVMS && OVMS_COMP_CELLULAR
     help
-        The size of each MUX channel buffers used for the modem.
+        The size of each MUX channel buffers used for the cellular modem.
 
-config OVMS_HW_MODEM_QUEUE_SIZE
+config OVMS_HW_CELLULAR_MODEM_QUEUE_SIZE
     int "MODEM UART driver queue size"
     default 50
-    depends on OVMS && OVMS_COMP_MODEM
+    depends on OVMS && OVMS_COMP_CELLULAR
     help
-        The size of the UART driver queue used for the modem.
+        The size of the UART driver queue used for the cellular modem.
 
-config OVMS_HW_MODEM_STACK_SIZE
+config OVMS_HW_CELLULAR_MODEM_STACK_SIZE
     int "Stack size for MODEM task"
-    default 4096
-    depends on OVMS && OVMS_COMP_MODEM
+    default 5632
+    depends on OVMS && OVMS_COMP_CELLULAR
     help
         The stack size of the OVMS Console and dynamic command tasks.
 
@@ -136,6 +167,13 @@ config OVMS_SYS_COMMAND_STACK_SIZE
     depends on OVMS
     help
         The stack size of the OVMS Console and dynamic command tasks.
+
+config OVMS_SYS_COMMAND_PRIORITY
+    int "Task priority for command execution"
+    default 5
+    depends on OVMS
+    help
+        The RTOS priority for the OVMS Console and dynamic command tasks.
 
 config OVMS_LOGFILE_QUEUE_SIZE
     int "Queue size for file logging"
@@ -201,12 +239,33 @@ config MG_ENABLE_DIRECTORY_LISTING
         Enable MONGOOSE directory listing support
 
 config MG_ENABLE_SSL
-    bool "Enable MONGOOSE SSL/TSL support"
+    bool "Enable MONGOOSE SSL/TLS support"
     default n
     depends on OVMS_SC_GPL_MONGOOSE
     depends on MBEDTLS_PSK_MODES
     help
-        Enable MONGOOSE SSL/TSL support
+        Enable MONGOOSE SSL/TLS support
+
+choice MG_SSL_IF
+    prompt "Select the MONGOOSE SSL/TLS library to use"
+        default MG_SSL_IF_WOLFSSL
+        depends on MG_ENABLE_SSL
+        help
+                MG_SSL_IF_MBEDTLS      Use mbedTLS (esp-idf default)
+                MG_SSL_IF_WOLFSSL      Use WolfSSL
+
+config MG_SSL_IF_MBEDTLS
+    bool "mbedTLS"
+    help
+        Use mbedTLS (esp-idf default)
+
+config MG_SSL_IF_WOLFSSL
+    bool "WolfSSL"
+    depends on OVMS_SC_GPL_WOLF
+    help
+        Use WolfSSL
+
+endchoice # MG_SSL_IF
 
 config MG_ENABLE_DEBUG
     bool "Enable MONGOOSE debug logging"
@@ -251,11 +310,48 @@ config OVMS_SC_JAVASCRIPT_DUKTAPE_QUEUE_SIZE
 
 config OVMS_SC_JAVASCRIPT_DUKTAPE_PRIORITY
     int "JavaScript (DukTape) task priority"
-    default 3
+    default 5
     depends on OVMS_SC_JAVASCRIPT_DUKTAPE
     help
         Priority for the DukTape task ("OVMS DukTape").
         The DukTape task runs the javascript framework.
+
+config OVMS_SC_JAVASCRIPT_DUKTAPE_HEAP_UMM
+    bool "Enable Javascript (Duktape) dedicated heap memory management"
+    default y
+    depends on OVMS_SC_JAVASCRIPT_DUKTAPE
+    help
+        Duktape does a lot of small SPIRAM memory allocations for the heap,
+        due to the Javascript memory management scheme leading to
+        fragmentation of main memory and overall performance degradation.
+        This option enables using a configurable dedicated chunk of SPIRAM
+        memory for Duktape (config module duktape.heapsize). The memory
+        management is implemented using the MIT licensed umm_malloc
+        library by Ralph Hempel (https://github.com/rhempel/umm_malloc).
+        
+        NOTE: this is a workaround for the bad fragmentation handling of
+        the esp-idf 3 memory allocator. esp-idf 4.3 includes a new memory
+        allocator with better fragmentation handling, possibly eliminating
+        the need for this.
+
+config OVMS_SC_JAVASCRIPT_DUKTAPE_HEAP_UMM_DEFAULTSIZE
+    int "Javascript/Duktape default size of dedicated memory chunk (KB)"
+    default 512
+    depends on OVMS_SC_JAVASCRIPT_DUKTAPE_HEAP_UMM
+    help
+        This is the compile time default for the Duktape heap size
+        if using the dedicated memory management. It can be overridden
+        at run time by the user configuration (module duktape.heapsize).
+
+config OVMS_SC_JAVASCRIPT_DUKTAPE_HEAP_UMM_BLOCKSIZE
+    int "Javascript/Duktape size of a memory block (bytes)"
+    default 32
+    depends on OVMS_SC_JAVASCRIPT_DUKTAPE_HEAP_UMM
+    help
+        Needs to be a multiple of 4 and at least 8.
+        The umm_malloc library limits the total amount of blocks to
+        32767, so total heap size is limited to 32767 x block size.
+        The default of 32 allows for heaps up to 1 MB.
 
 endmenu # Library support
 
@@ -271,10 +367,18 @@ config OVMS_VEHICLE_NONE
     help
         Enable to include support for base NONE vehicle stub.
 
+config OVMS_VEHICLE_MAXT90
+    bool "Maxus T90 EV (MT90)"
+    default y
+    depends on OVMS_VEHICLE_OBDII
+    help
+      Enable to include support for Maxus T90 EV.
+
 config OVMS_VEHICLE_OBDII
     bool "Include support for OBDII vehicles"
     default y
     depends on OVMS
+    depends on OVMS_COMP_POLLER
     help
         Enable to include support for OBDII vehicles.
 
@@ -291,6 +395,13 @@ config OVMS_VEHICLE_DEMO
     depends on OVMS
     help
         Enable to include support for demonstration vehicles.
+
+config OVMS_VEHICLE_ENERGICA
+    bool "Include support for Energica motorbikes"
+    default y
+    depends on OVMS
+    help
+        Enable to include support for Energica motorbikes
 
 config OVMS_VEHICLE_TESLAROADSTER
     bool "Include support for Tesla Roadster vehicles"
@@ -324,14 +435,23 @@ config OVMS_VEHICLE_NISSANLEAF
     bool "Include support for Nissan Leaf vehicles"
     default y
     depends on OVMS
+    depends on OVMS_COMP_POLLER
     help
         Enable to include support for Nissan Leaf vehicles.
+
+config OVMS_VEHICLE_NIU_GTEVO
+    bool "Include support for NIU MQi GT EVO/100"
+    default y
+    depends on OVMS
+    help
+        Enable to include support for NIU MQi GT EVO/100 electric scooters.
 
 config OVMS_VEHICLE_RENAULTTWIZY
     bool "Include support for Renault Twizy vehicles"
     default y
     depends on OVMS
     depends on OVMS_COMP_CANOPEN
+    depends on OVMS_COMP_POLLER
     help
         Enable to include support for Renault Twizy vehicles.
 
@@ -340,27 +460,64 @@ config OVMS_VEHICLE_RENAULTZOE
     default y
     depends on OVMS
     depends on OVMS_COMP_CANOPEN
+    depends on OVMS_COMP_POLLER
     help
         Enable to include support for Renault Zoe vehicles.
+
+config OVMS_VEHICLE_RENAULTZOE_PH2
+    bool "Include support for Renault Zoe Phase2 vehicles"
+    default y
+    depends on OVMS
+    depends on OVMS_COMP_CANOPEN
+    depends on OVMS_COMP_POLLER
+    help
+        Enable to include support for Renault Zoe Phase 2 vehicles.
 
 config OVMS_VEHICLE_MAXED3
     bool "Include support for Maxus eDeliver3 vehicle"
     default y
     depends on OVMS
+    depends on OVMS_COMP_POLLER
     help
         Enable to include support for Maxus eDeliver3 vehicle.
+        
+config OVMS_VEHICLE_MAXE56
+    bool "Include support for Maxus Euniq 5 6-seats vehicle"
+    default y
+    depends on OVMS
+    depends on OVMS_COMP_POLLER
+    help
+        Enable to include support for Maxus Euniq 5 6-seats vehicle.
+        
+config OVMS_VEHICLE_MAXE6
+    bool "Include support for Maxus Euniq 6 vehicle"
+    default y
+    depends on OVMS
+    depends on OVMS_COMP_POLLER
+    help
+        Enable to include support for Maxus Euniq 6 vehicle.
 
 config OVMS_VEHICLE_KIASOULEV
     bool "Include support for Kia Soul EV vehicles"
     default y
     depends on OVMS
+    depends on OVMS_COMP_POLLER
     help
         Enable to include support for Kia Soul EV vehicles.
+
+config OVMS_VEHICLE_BOLTEV
+    bool "Include support for Bolt EV/Ampera-e vehicles"
+    default y
+    depends on OVMS
+    depends on OVMS_COMP_POLLER
+    help
+        Enable to include support for Bolt EV/Ampera-e vehicles"
 
 config OVMS_VEHICLE_VOLTAMPERA
     bool "Include support for Volt/Ampera vehicles"
     default y
     depends on OVMS
+    depends on OVMS_COMP_POLLER
     help
         Enable to include support for Volt/Ampera vehicles.
 
@@ -368,6 +525,7 @@ config OVMS_VEHICLE_THINKCITY
     bool "Include support for Think City vehicles"
     default y
     depends on OVMS
+    depends on OVMS_COMP_POLLER
     help
         Enable to include support for Think City vehicles.
 
@@ -375,6 +533,7 @@ config OVMS_VEHICLE_SMARTED
     bool "Include support for Smart ED vehicle"
     default y
     depends on OVMS
+    depends on OVMS_COMP_POLLER
     help
         Enable to include support for Smart ED vehicle.
 
@@ -382,6 +541,7 @@ config OVMS_VEHICLE_SMARTEQ
     bool "Include support for Smart ED/EQ Gen.4 vehicle"
     default y
     depends on OVMS
+    depends on OVMS_COMP_POLLER
     help
         Enable to include support for Smart ED/EQ Gen.4 vehicle.
 
@@ -389,6 +549,7 @@ config OVMS_VEHICLE_MITSUBISHI
     bool "Include support for Mitsubishi iMiev vehicle"
     default y
     depends on OVMS
+    depends on OVMS_COMP_POLLER
     help
         Enable to include support for Mitsubishi iMiev vehicle.
 
@@ -414,12 +575,27 @@ config OVMS_VEHICLE_FIAT500
     help
         Enable to include support for FIAT 500 vehicle.
 
+config OVMS_VEHICLE_FIATEDOBLO
+    bool "Include support for Fiat e-Doblo vehicle"
+    default y
+    depends on OVMS
+    help
+        Enable to include support for FIAT e-Doblo vehicle.
+
 config OVMS_VEHICLE_VWEUP
     bool "Include support for VW e-up! vehicle"
     default y
     depends on OVMS
+    depends on OVMS_COMP_POLLER
     help
         Enable to include support for vehicles VW e-up! (all model years), Seat Mii electric, and Skoda Citigo-e iV.
+
+config OVMS_VEHICLE_VWEGOLF
+    bool "Include support for VW e-Golf vehicle"
+    default y
+    depends on OVMS
+    help
+        Enable to include support for VW e-Golf vehicle.
 
 config OVMS_VEHICLE_MERCEDESB250E
     bool "Include support for Mercedes-Benz B250E (W242) vehicle"
@@ -432,13 +608,23 @@ config OVMS_VEHICLE_CADILLAC_C2_CTS
     bool "Include support for Cadillac 2nd gen CTS vehicle"
     default n
     depends on OVMS
+    depends on OVMS_COMP_POLLER
     help
         Enable to include support for Cadillac 2nd gen CTS vehicle.
+
+config OVMS_VEHICLE_CADILLAC_CT5
+    bool "Include support for Cadillac CT5 vehicle"
+    default n
+    depends on OVMS
+    depends on OVMS_COMP_POLLER
+    help
+        Enable to include support for Cadillac CT5 vehicle.
 
 config OVMS_VEHICLE_CHEVROLET_C6_CORVETTE
     bool "Include support for Chevrolet C6 Corvette vehicle"
     default n
     depends on OVMS
+    depends on OVMS_COMP_POLLER
     help
         Enable to include support for Chevrolet C6 Corvette vehicle.
 
@@ -446,6 +632,7 @@ config OVMS_VEHICLE_MG_EV
     bool "Include support for MG ZS EV vehicles"
     default y
     depends on OVMS
+    depends on OVMS_COMP_POLLER
     help
         Enable to include support for MG ZS EV vehicles.
 
@@ -453,32 +640,107 @@ config OVMS_VEHICLE_BMWI3
     bool "Include support for BMW i3/i3s"
     default y
     depends on OVMS
+    depends on OVMS_COMP_POLLER
     help
         Enable to include support for BMW i3 or i3s vehicles
+
+config OVMS_VEHICLE_MINISE
+    bool "Include support for Mini Cooper SE"
+    default y
+    depends on OVMS
+    depends on OVMS_COMP_POLLER
+    help
+        Enable to include support for Mini Cooper SE vehicles
 
 config OVMS_VEHICLE_HYUNDAI_IONIQVFL
     bool "Include support for Hyundai Ioniq Electric 28kWh (vFL)"
     default y
     depends on OVMS
+    depends on OVMS_COMP_POLLER
     help
         Enable to include support for Hyundai Ioniq Electric 28kWh (vFL).
 
+config OVMS_VEHICLE_HYUNDAI_IONIQ5
+    bool "Include support for Hyundai Ioniq 5"
+    default y
+    depends on OVMS
+    depends on OVMS_COMP_POLLER
+    help
+        Enable to include support for Hyundai Ioniq 5.
+
+config OVMS_VEHICLE_JAGUARIPACE
+    bool "Include support for Jaguar Ipace"
+    default y
+    depends on OVMS
+    depends on OVMS_COMP_POLLER
+    help
+        Enable to include support for Jaguar Ipace.
+
+config OVMS_VEHICLE_TOYOTARAV4EV
+    bool "Include support for Toyota RAV4 EV vehicles"
+    default y
+    depends on OVMS
+    help
+        Enable to include support for Toyota RAV4 EV vehicles.
+
+config OVMS_VEHICLE_BYD_ATTO3
+    bool "Include support for BYD Atto 3"
+    default y
+    depends on OVMS
+    depends on OVMS_COMP_POLLER
+    help
+        Enable support for BYD Atto 3
+
+config OVMS_VEHICLE_MAPLE60S
+    bool "Include support for Maple 60s"
+    default y
+    depends on OVMS
+    depends on OVMS_COMP_POLLER
+    help
+        Enable support for Maple 60s
+
+config OVMS_VEHICLE_ZOMBIE_VCU
+    bool "Include support for EVBMW Zombieverter VCU"
+    default y
+    depends on OVMS
+    depends on OVMS_COMP_POLLER
+    help
+        Enable to include support for EVBMW Zombieverter VCU.
+
+config OVMS_VEHICLE_TOYOTA_BZ4X
+    bool "Include support for Toyota bZ4X vehicles"
+    default y
+    depends on OVMS
+    depends on OVMS_COMP_POLLER
+    help
+        Enable to include support for Toyota bZ4X vehicles.
+        Built on the shared Toyota e-TNGA platform module.
+
+config OVMS_VEHICLE_SUBARU_SOLTERRA
+    bool "Include support for Subaru Solterra vehicles"
+    default y
+    depends on OVMS
+    depends on OVMS_COMP_POLLER
+    help
+        Enable to include support for Subaru Solterra vehicles.
+        Built on the shared Toyota e-TNGA platform module.
+
 config OVMS_VEHICLE_RXTASK_STACK
-    int "Stack size for vehicle RX task"
+    int "Stack size for ISOTP Poller RX task"
     default 6144
     depends on OVMS
     help
-        Stack size for the vehicle CAN RX task ("Vrx Task").
+        Stack size for the ISOTP Poller CAN RX task ("Vrx Task").
         The RX task triggers events and metrics updates so needs to be
         able to process the attached event/metrics listeners.
         Standard stack usage of this task is currently around 1400 bytes.
 
 config OVMS_VEHICLE_CAN_RX_QUEUE_SIZE
-    int "Vehicle CAN queue size"
+    int "Poller CAN queue size"
     default 40
     depends on OVMS
     help
-        The size of the CAN bus RX queue (at the vehicle component).
+        The size of the CAN bus RX queue (at the ISOTP Poller component).
 
 endmenu # Vehicle Support
 
@@ -535,10 +797,12 @@ config OVMS_COMP_MCP2515
 
 config OVMS_COMP_EXTERNAL_SWCAN
     bool "Include support for external SWCAN module (swcan bus)"
-    default n
+    default y
     depends on OVMS
     help
-        Enable to include support for external SWCAN module. Replaces the second internal MCP2515 CAN controller
+        Enable to include support for external SWCAN module.
+        Replaces the second internal MCP2515 CAN controller if requested by a vehicle.
+        Currently Bolt and Volt/Ampera support this.
 
 config OVMS_COMP_ADC
     bool "Include support for ADC (reading 12V line voltage)"
@@ -631,19 +895,19 @@ config OVMS_COMP_TPMS
     help
         Enable to include support for TPMS tyre sets
 
-config OVMS_COMP_MODEM
-    bool "Include support for modems"
+config OVMS_COMP_CELLULAR
+    bool "Include support for cellular modems"
     default y
     depends on OVMS
     help
-        Enable to include support for modems
+        Enable to include support for cellular modems
 
-config OVMS_COMP_MODEM_SIMCOM
-    bool "Include support for SIMCOM modems"
+config OVMS_COMP_CELLULAR_SIMCOM
+    bool "Include support for SIMCOM cellular modems"
     default y
-    depends on OVMS && OVMS_COMP_MAX7317 && OVMS_COMP_MODEM
+    depends on OVMS && OVMS_COMP_CELLULAR && ( OVMS_COMP_MAX7317 || OVMS_HW_REMAP_GPIO )
     help
-        Enable to include support for SIMCOM modems
+        Enable to include support for SIMCOM cellular modems
 
 config OVMS_COMP_SDCARD
     bool "Include support for SD CARDs"
@@ -656,6 +920,7 @@ config OVMS_COMP_OBD2ECU
     bool "Include support for OBDII ECU"
     default y
     depends on OVMS
+    depends on OVMS_COMP_POLLER
     help
         Enable to include support for OBDII ECU
 
@@ -717,6 +982,15 @@ config OVMS_COMP_CANOPEN_WRK_STACK
         updates so can run with a smaller stack than the RX task.
         Standard stack usage for the Twizy is currently around 1000 bytes.
 
+menuconfig OVMS_COMP_POLLER
+    bool "Include ISOTP Poller framework"
+    default y
+    depends on OVMS
+    help
+        The ISOTP Poller framework provides a client API for ISOTP/VWTP
+        protocol address polling.
+        It provides some simple shell commands for status.
+
 config OVMS_COMP_PLUGINS
     bool "Include support for PLUGINS"
     default y
@@ -766,5 +1040,12 @@ config OVMS_DEV_DEBUGNOTIFICATIONS
     depends on OVMS
     help
         Enable to show notifications raised
+
+config OVMS_DEV_NETMANAGER_PING
+    bool "Enable netmanager ping support"
+    default n
+    depends on OVMS && LWIP_ICMP
+    help
+        Enable to add 'network ping' command
 
 endmenu # Developer Options

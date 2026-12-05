@@ -8,10 +8,18 @@ BUGS and TODO:
 #include <string.h>
 #include <ctype.h>
 #include <stdlib.h>
+#include "esp_heap_caps.h"
 #include "microrl.h"
 #ifdef _USE_LIBC_STDIO
 #include <stdio.h>
 #endif
+
+/* Prefer SPIRAM (https://esp32.com/viewtopic.php?t=33676) */
+#define MALLOC2(s) heap_caps_malloc_prefer((s), 1, \
+    MALLOC_CAP_SPIRAM, MALLOC_CAP_DEFAULT);
+
+#define true  1
+#define false 0
 
 //#define DBG(...) fprintf(stderr, "\033[33m");fprintf(stderr,__VA_ARGS__);fprintf(stderr,"\033[0m");
 
@@ -220,7 +228,8 @@ static int split (microrl_t * pThis, int limit, char const ** tkn_arr)
 		while ((pThis->cmdline [ind] == '\0') && (ind < limit)) {
 			ind++;
 		}
-		if (!(ind < limit)) return i;
+		if (!(ind < limit))
+			return i;
 #ifdef _USE_QUOTING
 		if (pThis->cmdline [ind] == '\'' || pThis->cmdline [ind] == '"') {
 			if (iq >= _QUOTED_TOKEN_NMB) {
@@ -368,7 +377,7 @@ static void terminal_print_line (microrl_t * pThis, int pos, int reset)
 			*j = '\0';
 			pThis->print (pThis, str);
 			j = str;
-	}		
+	}
 	*j++ = '\033';   // delete all past end of text
 	*j++ = '[';
 	*j++ = 'K';
@@ -389,9 +398,9 @@ void microrl_init (microrl_t * pThis, void (*print) (microrl_t*, const char *), 
 }
 
 //*****************************************************************************
-void microrl_set_complete_callback (microrl_t * pThis, char ** (*get_completion)(microrl_t*, int, const char* const*))
+void microrl_set_complete_callback (microrl_t * pThis, char ** (*get_completion_ext) (microrl_t* pThis, int argc, const char * const * argv, int *complete_common, int *finished ))
 {
-	pThis->get_completion = get_completion;
+	pThis->get_completion = get_completion_ext;
 }
 
 //*****************************************************************************
@@ -551,18 +560,29 @@ static int common_len (char ** arr)
 //*****************************************************************************
 static void microrl_get_complite (microrl_t * pThis)
 {
-	char const * tkn_arr[_COMMAND_TOKEN_NMB];
+	char const ** tkn_arr;
 	char ** compl_token;
 
 	if (pThis->get_completion == NULL) // callback was not set
 		return;
 
-	int status = split (pThis, pThis->cursor, tkn_arr);
-	if (status < 0)
+	tkn_arr = MALLOC2(_COMMAND_TOKEN_NMB * sizeof(*tkn_arr));
+	if (tkn_arr == NULL) {
+		pThis->error_print (pThis, "ERROR:malloc failed" ENDL);
 		return;
+	}
+
+	int status = split (pThis, pThis->cursor, tkn_arr);
+	if (status < 0) {
+		free(tkn_arr);
+		return;
+	}
 	if (pThis->cmdline[pThis->cursor-1] == '\0')
 		tkn_arr[status++] = "";
-	compl_token = pThis->get_completion (pThis, status, tkn_arr);
+
+	int final = true;
+	int complete_len = -1;
+	compl_token = pThis->get_completion (pThis, status, tkn_arr, &complete_len, &final);
 #ifdef _USE_QUOTING
 	restore (pThis);
 #endif
@@ -600,25 +620,35 @@ static void microrl_get_complite (microrl_t * pThis)
 			*j = '\0';
 			pThis->print (pThis, str);
 			print_prompt (pThis);
-			len = common_len (compl_token);
+			if (complete_len >= 0)
+				len = complete_len;
+			else
+				len = common_len (compl_token);
 			pos = 0;
 		}
 
 		if (len) {
 			microrl_insert_text (pThis, compl_token[0] + strlen(tkn_arr[status-1]),
 			                     len - strlen(tkn_arr[status-1]));
-			if (compl_token[1] == NULL)
+			if (final && compl_token[1] == NULL)
 				microrl_insert_text (pThis, " ", 1);
 		}
 		terminal_print_line (pThis, pos, 0);
 	}
+	free(tkn_arr);
 }
 #endif
 
 //*****************************************************************************
 void new_line_handler(microrl_t * pThis){
-	char const * tkn_arr [_COMMAND_TOKEN_NMB];
+	char const ** tkn_arr;
 	int status;
+
+	tkn_arr = MALLOC2(_COMMAND_TOKEN_NMB * sizeof(*tkn_arr));
+	if (tkn_arr == NULL) {
+		pThis->error_print (pThis, "ERROR:malloc failed" ENDL);
+		return;
+	}
 
 	terminal_newline (pThis);
 #ifdef _USE_HISTORY
@@ -643,6 +673,7 @@ void new_line_handler(microrl_t * pThis){
 #ifdef _USE_HISTORY
 	pThis->ring_hist.cur = 0;
 #endif
+	free(tkn_arr);
 }
 
 //*****************************************************************************

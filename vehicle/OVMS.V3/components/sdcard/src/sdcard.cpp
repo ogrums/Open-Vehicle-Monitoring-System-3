@@ -68,7 +68,7 @@ void sdcard::Ticker1(std::string event, void* data)
         {
         MyEvents.SignalEvent("sd.unmounted", NULL);
         if (MyBoot.IsShuttingDown())
-          MyBoot.RestartReady(TAG);
+          MyBoot.ShutdownReady(TAG);
         }
       }
     }
@@ -78,7 +78,7 @@ void sdcard::EventSystemShutDown(std::string event, void* data)
   {
   if (m_mounted && event == "system.shuttingdown")
     {
-    MyBoot.RestartPending(TAG);
+    MyBoot.ShutdownPending(TAG);
     ESP_LOGI(TAG,"Unmounting SDCARD for reset");
     unmount();
     }
@@ -97,13 +97,13 @@ static void IRAM_ATTR sdcard_isr_handler(void* arg)
 sdcard::sdcard(const char* name, bool mode1bit, bool autoformat, int cdpin)
   : pcp(name)
   {
-  m_host = SDMMC_HOST_DEFAULT();
+  m_host = sdmmc_host_t SDMMC_HOST_DEFAULT();
   if (mode1bit)
     {
     m_host.flags = SDMMC_HOST_FLAG_1BIT;
     }
 
-  m_slot = SDMMC_SLOT_CONFIG_DEFAULT();
+  m_slot = sdmmc_slot_config_t SDMMC_SLOT_CONFIG_DEFAULT();
 // Disable driver-level CD pin, as we do this ourselves
 //  if (cdpin)
 //    {
@@ -154,6 +154,11 @@ esp_err_t sdcard::mount()
     ESP_LOGE(TAG, "mount failed: already mounted");
     return ESP_FAIL;
     }
+  else if (MyBoot.GetBootReason() == BR_PartitionUpdate)
+    {
+    ESP_LOGE(TAG, "mount failed: partition update detected");
+    return ESP_FAIL;
+    }
 
   m_host.max_freq_khz = MyConfig.GetParamValueInt("sdcard", "maxfreq.khz", 16000);
   esp_err_t ret = esp_vfs_fat_sdmmc_mount("/sd", &m_host, &m_slot, &m_mount, &m_card);
@@ -195,7 +200,11 @@ esp_err_t sdcard::unmount(bool hard /*=false*/)
     }
   else
     {
+#if ESP_IDF_VERSION_MAJOR >= 5
+    esp_err_t ret = esp_vfs_fat_sdcard_unmount("/sd", m_card);
+#else
     esp_err_t ret = esp_vfs_fat_sdmmc_unmount();
+#endif
     if (ret == ESP_OK)
       {
       ESP_LOGI(TAG, "unmount done");

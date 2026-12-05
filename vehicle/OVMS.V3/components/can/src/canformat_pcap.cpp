@@ -73,8 +73,13 @@ std::string canformat_pcap::get(CAN_log_message_t* message)
   if (message->frame.FIR.B.FF == CAN_frame_ext) idfl |= CANFORMAT_PCAP_FL_EXT;
   if (message->frame.FIR.B.RTR == CAN_RTR) idfl |= CANFORMAT_PCAP_FL_RTR;
   m.phdr.idflags = htobe32(idfl);
-  m.phdr.len = message->frame.FIR.B.DLC;
 
+  if (message->frame.FIR.B.DLC > 8)
+    {
+    ESP_LOGW(TAG, "DLC too long: %d", message->frame.FIR.B.DLC);
+    return std::string("");
+    }
+  m.phdr.len = message->frame.FIR.B.DLC;
   memcpy(m.data, message->frame.data.u8, message->frame.FIR.B.DLC);
 
   return std::string((const char*)&m, sizeof(m));
@@ -101,7 +106,7 @@ std::string canformat_pcap::getheader(struct timeval *time)
   return std::string((const char*)&h, sizeof(h));
   }
 
-size_t canformat_pcap::put(CAN_log_message_t* message, uint8_t *buffer, size_t len, void* userdata)
+size_t canformat_pcap::put(CAN_log_message_t* message, uint8_t *buffer, size_t len, bool* hasmore, canlogconnection* clc)
   {
   union
     {
@@ -117,6 +122,7 @@ size_t canformat_pcap::put(CAN_log_message_t* message, uint8_t *buffer, size_t l
   if (m_buf.UsedSpace() < 24) return consumed; // Insufficient data so far
 
   // At this point, we have our 24 bytes...
+  *hasmore = true;  // Call us again to see if we have more frames to process
   m_buf.Peek(24,(uint8_t*)&m);
   uint32_t magic = be32toh(m.header.magic_number);
   if (magic == 0xa1b2c3d4)
@@ -134,7 +140,7 @@ size_t canformat_pcap::put(CAN_log_message_t* message, uint8_t *buffer, size_t l
            (magic == 0xa1b23c4d)||
            (magic == 0x4d3cb2a1))
     {
-    ESP_LOGE(TAG,"pcap format %08x not supported: Discarding",magic);
+    ESP_LOGE(TAG,"pcap format %08" PRIx32 " not supported: Discarding",magic);
     SetServeDiscarding(true);
     return consumed;
     }

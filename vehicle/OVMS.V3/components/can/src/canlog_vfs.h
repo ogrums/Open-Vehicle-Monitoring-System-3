@@ -30,6 +30,23 @@
 
 #include "canlog.h"
 
+
+class canlog_vfs_conn: public canlogconnection
+  {
+  public:
+    canlog_vfs_conn(canlog* logger, std::string format, canformat::canformat_serve_mode_t mode);
+    virtual ~canlog_vfs_conn();
+
+  public:
+    virtual void OutputMsg(CAN_log_message_t& msg, std::string &result);
+    virtual std::string GetStats();
+
+  public:
+    FILE*               m_file;
+    size_t              m_file_size;
+  };
+
+
 class canlog_vfs : public canlog
   {
   public:
@@ -39,18 +56,15 @@ class canlog_vfs : public canlog
   public:
     virtual bool Open();
     virtual void Close();
-    virtual bool IsOpen();
     virtual std::string GetInfo();
-
-  public:
-    virtual void OutputMsg(CAN_log_message_t& msg);
+    virtual size_t GetFileSize();
 
   public:
     virtual void MountListener(std::string event, void* data);
+    virtual std::string GetStats();
 
   public:
     std::string         m_path;
-    FILE*               m_file;
   };
 
 #endif // __CANLOG_VFS_H__

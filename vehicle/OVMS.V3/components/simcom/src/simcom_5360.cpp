@@ -45,7 +45,7 @@ class simcom5360Init
 simcom5360Init::simcom5360Init()
   {
   ESP_LOGI(TAG, "Registering SIM5360 modem driver (4650)");
-  MyModemFactory.RegisterModemDriver<simcom5360>(model,name);
+  MyCellularModemFactory.RegisterCellularModemDriver<simcom5360>(model,name);
   }
 
 simcom5360::simcom5360()
@@ -55,6 +55,10 @@ simcom5360::simcom5360()
 simcom5360::~simcom5360()
   {
   }
+
+std::string simcom5360::GetNetTypes() {
+  return "auto 2G 3G";
+}
 
 const char* simcom5360::GetModel()
   {
@@ -66,14 +70,47 @@ const char* simcom5360::GetName()
   return name;
   }
 
+  void simcom5360::StatusPoller()
+  {
+  if (m_modem->m_mux != NULL)
+    {
+    // The ESP32 UART queue has a capacity of 128 bytes, NMEA and PPP data may be
+    // coming in concurrently, and we cannot use flow control.
+    // Reduce the queue stress by distributing the status poll:
+    switch (++m_statuspoller_step)
+      {
+      case 1:
+        m_modem->muxtx(GetMuxChannelPOLL(), "AT+CREG?;+CCLK?;+CSQ\r\n");
+        // → ~ 55 bytes, e.g.
+        //  +CREG: 1,5  +CCLK: "22/10/02,09:33:27+08"  +CSQ: 24,99
+        break;
+      case 2:
+        m_modem->muxtx(GetMuxChannelPOLL(), "AT+CPSI?\r\n");
+        // → ~ 60 bytes, e.g.
+        //  +CPSI: GSM,Online,262-02,0x011f,14822,4 EGSM 900,-67,0,40-40
+        break;
+      case 3:
+        m_modem->muxtx(GetMuxChannelPOLL(), "AT+COPS?\r\n");
+        // → ~ 35 bytes, e.g.
+        //  +COPS: 0,0,"vodafone.de Hologram",0
+
+        // done, fallthrough:
+        FALLTHROUGH;
+      default:
+        m_statuspoller_step = 0;
+        break;
+      }
+    }
+  }
+
 bool simcom5360::State1Leave(modem::modem_state1_t oldstate)
   {
-  return false;
+  return modemdriver::State1Leave(oldstate);
   }
 
 bool simcom5360::State1Enter(modem::modem_state1_t newstate)
   {
-  return false;
+  return modemdriver::State1Enter(newstate);
   }
 
 modem::modem_state1_t simcom5360::State1Activity(modem::modem_state1_t curstate)
@@ -87,7 +124,7 @@ modem::modem_state1_t simcom5360::State1Activity(modem::modem_state1_t curstate)
     return modem::None;
     }
 
-  return curstate;
+  return modemdriver::State1Activity(curstate);
   }
 
 modem::modem_state1_t simcom5360::State1Ticker1(modem::modem_state1_t curstate)
@@ -104,7 +141,7 @@ modem::modem_state1_t simcom5360::State1Ticker1(modem::modem_state1_t curstate)
         m_modem->tx("AT+CPIN?;+CREG=1;+CTZU=1;+CTZR=1;+CLIP=1;+CMGF=1;+CNMI=1,2,0,0,0;+CSDH=1;+CMEE=2;+CSQ;+AUTOCSQ=1,1;E0;S0=0\r\n");
         break;
       case 12:
-        m_modem->tx("AT+CGMR;+ICCID\r\n");
+        m_modem->tx("AT+CGMR;+CICCID\r\n");
         break;
       case 16:
         m_modem->tx("AT+CMUXSRVPORT=3,1\r\n");
@@ -119,11 +156,13 @@ modem::modem_state1_t simcom5360::State1Ticker1(modem::modem_state1_t curstate)
         m_modem->tx("AT+CMUXSRVPORT=0,5\r\n");
         break;
       case 20:
-        m_modem->tx("AT+CMUX=0\r\n");
+        // start MUX mode, route URCs to MUX channel 3 (POLL)
+        // Note: NMEA URCs will still be sent only on channel 1 (NMEA) by the SIMCOM 5360
+        m_modem->tx("AT+CMUX=0;+CATR=6\r\n");
         break;
       }
     return modem::None;
     }
 
-  return curstate;
+  return modemdriver::State1Ticker1(curstate);
   }

@@ -31,7 +31,7 @@
 #ifndef __SIMCOM_7600_H__
 #define __SIMCOM_7600_H__
 
-#include "ovms_modem.h"
+#include "ovms_cellular.h"
 
 class simcom7600 : public modemdriver
   {
@@ -49,8 +49,14 @@ class simcom7600 : public modemdriver
     int GetMuxChannelDATA() { return 2; }
     int GetMuxChannelPOLL() { return 3; }
     int GetMuxChannelCMD()  { return 4; }
+    void StartupNMEA();
+    void ShutdownNMEA();
+    void StatusPoller();
 
     void PowerCycle();
+    void PowerOff();
+    std::string GetNetTypes();
+
     bool State1Leave(modem::modem_state1_t oldstate);
     bool State1Enter(modem::modem_state1_t newstate);
     modem::modem_state1_t State1Activity(modem::modem_state1_t curstate);

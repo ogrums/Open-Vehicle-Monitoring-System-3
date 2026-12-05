@@ -88,6 +88,7 @@ typedef enum
   __CAN_IRQ_ERR_PASSIVE=        BIT(5),             // IR.5 Error Passive Interrupt (passive state change)
   __CAN_IRQ_ARB_LOST=           BIT(6),             // IR.6 Arbitration Lost Interrupt
   __CAN_IRQ_BUS_ERR=            BIT(7),             // IR.7 Bus Error Interrupt
+  __CAN_IRQ_INVALID_RX=         BIT(8),             // Invalid RX Frame (synthetic)
   } ESP32CAN_IRQ_t;
 
 /* 
@@ -273,8 +274,24 @@ typedef struct
     {
     struct
       {
-      uint32_t CODE[4];						/**< \brief Acceptance Message ID */
-      uint32_t MASK[4];						/**< \brief Acceptance Mask */
+      union
+        {
+        uint32_t U;
+        struct
+          {
+          unsigned int ACR:8;						/**< \brief Acceptance Code */
+          unsigned int reserved_24:24;
+          } B;
+        } CODE[4];
+      union
+        {
+        uint32_t U;
+        struct
+          {
+          unsigned int AMR:8;						/**< \brief Acceptance Mask */
+          unsigned int reserved_24:24;
+          } B;
+        } MASK[4];
       uint32_t RESERVED2[5];
       } ACC;										/**< \brief Acceptance filtering */
     struct

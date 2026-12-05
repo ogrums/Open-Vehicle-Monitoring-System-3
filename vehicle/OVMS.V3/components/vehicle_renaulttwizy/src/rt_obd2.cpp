@@ -58,7 +58,7 @@ using namespace std;
 #define SESSION_EXTDIAG           0xC0
 
 
-const OvmsVehicle::poll_pid_t twizy_poll_default[] = {
+const OvmsPoller::poll_pid_t twizy_poll_default[] = {
   // Note: poller ticker cycles at 3600 seconds = max period
   // { txid, rxid, type, pid, { period_off, period_drive, period_charge }, bus, protocol }
   { CLUSTER_TXID, CLUSTER_RXID,  VEHICLE_POLL_TYPE_OBDIISESSION, SESSION_EXTDIAG,  { 0,   10,   60 }, 0, ISOTP_STD },
@@ -140,7 +140,7 @@ void OvmsVehicleRenaultTwizy::ObdTicker1()
     new_state = 0;
   else if (twizy_flags.Charging)
     new_state = 2;
-  else if (twizy_flags.CarAwake)
+  else if (twizy_flags.SysAwake)
     new_state = 1;
   else
     new_state = 0;
@@ -153,22 +153,21 @@ void OvmsVehicleRenaultTwizy::ObdTicker1()
 }
 
 
-void OvmsVehicleRenaultTwizy::IncomingPollReply(
-  canbus* bus, uint16_t type, uint16_t pid, uint8_t* data, uint8_t length, uint16_t mlremain)
+void OvmsVehicleRenaultTwizy::IncomingPollReply(const OvmsPoller::poll_job_t &job, uint8_t* data, uint8_t length)
 {
   string& rxbuf = twizy_obd_rxbuf;
 
   // init / fill rx buffer:
-  if (m_poll_ml_frame == 0) {
+  if (job.mlframe == 0) {
     rxbuf.clear();
-    rxbuf.reserve(length + mlremain);
+    rxbuf.reserve(length + job.mlremain);
   }
   rxbuf.append((char*)data, length);
-  if (mlremain)
+  if (job.mlremain)
     return;
   
   // complete:
-  switch (pid) {
+  switch (job.pid) {
 
     // VIN:
     case CLUSTER_PID_VIN: {
@@ -190,7 +189,7 @@ void OvmsVehicleRenaultTwizy::IncomingPollReply(
 
     // Ignored:
     case SESSION_EXTDIAG:
-      ESP_LOGV(TAG, "OBD2: ignored reply [%02x %02x]", type, pid);
+      ESP_LOGV(TAG, "OBD2: ignored reply [%02x %02x]", job.type, job.pid);
       break;
     
     // Unknown: output
@@ -200,7 +199,7 @@ void OvmsVehicleRenaultTwizy::IncomingPollReply(
       do {
         rlen = FormatHexDump(&buf, rxbuf.data() + offset, rlen, 16);
         offset += 16;
-        ESP_LOGW(TAG, "OBD2: unhandled reply [%02x %02x]: %s", type, pid, buf ? buf : "-");
+        ESP_LOGW(TAG, "OBD2: unhandled reply [%02x %02x]: %s", job.type, job.pid, buf ? buf : "-");
       } while (rlen);
       if (buf)
         free(buf);
@@ -218,7 +217,7 @@ void OvmsVehicleRenaultTwizy::IncomingPollReply(
 }
 
 
-void OvmsVehicleRenaultTwizy::IncomingPollError(canbus* bus, uint16_t type, uint16_t pid, uint16_t code)
+void OvmsVehicleRenaultTwizy::IncomingPollError(const OvmsPoller::poll_job_t &job, int32_t code)
 {
   // single poll?
   if (!twizy_obd_rxwait.IsAvail()) {
@@ -235,7 +234,7 @@ int OvmsVehicleRenaultTwizy::ObdRequest(uint16_t txid, uint16_t rxid, string req
   OvmsMutexLock lock(&twizy_obd_request);
 
   // prepare single poll:
-  OvmsVehicle::poll_pid_t poll[] = {
+  OvmsPoller::poll_pid_t poll[] = {
     { txid, rxid, 0, 0, { 1, 1, 1 }, 0, ISOTP_STD },
     POLL_LIST_END
   };
@@ -313,7 +312,7 @@ void OvmsVehicleRenaultTwizy::FormatDTC(StringWriter& buf, int i, cluster_dtc& e
                e.Ef ? " Ef" : "",
                e.Dc ? " Dc" : "",
                e.DNS ? " DNS" : "");
-    buf.printf("   @ %dkm %dkph SOC=%d%% BV=%dV TC=%d IC=%d",
+    buf.printf("   @ %" PRId32 "km %dkph SOC=%d%% BV=%dV TC=%d IC=%d",
                e.getOdometer(), e.Speed, e.BL, e.getBV(),
                e.TimeCounter, e.IgnitionCycle);
   }
@@ -469,36 +468,30 @@ void OvmsVehicleRenaultTwizy::shell_obd_cleardtc(int verbosity, OvmsWriter* writ
     writer->puts("ERROR: CAN bus write access disabled.");
     return;
   }
-  else if (!twizy->twizy_flags.CarAwake) {
+  else if (!twizy->twizy_flags.SysAwake) {
     writer->puts("ERROR: Car is offline.");
     return;
   }
 
-  twizy->ResetDTCStats();
-
-  CAN_frame_t txframe = {};
-  txframe.FIR.B.FF = CAN_frame_std;
-  txframe.FIR.B.DLC = 8;
-  txframe.MsgID = CLUSTER_TXID;
-
-  // StartDiagnosticSession.ExtendedDiagnostic:
-  //  - Request 10C0
-  //  - Response 50C0 (unchecked)
-  txframe.data.u8[0] = 0x02;
-  txframe.data.u8[1] = 0x10;
-  txframe.data.u8[2] = 0xC0;
-  txframe.Write(twizy->m_can1);
-
-  // ClearDiagnosticInformation.All:
+  // ClearDiagnosticInformation.All@CLUSTER:
   //  - Request 14FFFFFF
-  //  - Response 54 (unchecked)
-  txframe.data.u8[0] = 0x04;
-  txframe.data.u8[1] = 0x14;
-  txframe.data.u8[2] = 0xFF;
-  txframe.data.u8[3] = 0xFF;
-  txframe.data.u8[4] = 0xFF;
-  txframe.Write(twizy->m_can1);
+  //  - Response 54 (ISO-TP ACK, no payload)
+  uint16_t txid = CLUSTER_TXID, rxid = CLUSTER_RXID;
+  string request = "\x14\xFF\xFF\xFF";
+  string response;
+  
+  // execute request:
+  int err = twizy->ObdRequest(txid, rxid, request, response);
+  if (err == -1) {
+    writer->puts("ERROR: timeout waiting for response");
+    return;
+  } else if (err) {
+    writer->printf("ERROR: request failed with response error code %02X\n", err);
+    return;
+  }
 
+  // success:
+  twizy->ResetDTCStats();
   writer->puts("DTC store has been cleared.");
 }
 

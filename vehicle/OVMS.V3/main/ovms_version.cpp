@@ -33,14 +33,20 @@ static const char *TAG = "version";
 
 #include <esp_image_format.h>
 #include <esp_ota_ops.h>
+#include "esp_idf_version.h"
+#if ESP_IDF_VERSION_MAJOR >= 5
+#include <esp_chip_info.h>
+#else
 #include <esp_system.h>
+#endif
 #include "ovms.h"
 #include "ovms_version.h"
 #include "ovms_config.h"
 #include "ovms_metrics.h"
 #include "metrics_standard.h"
 #include "ovms_events.h"
-
+#include "ovms_peripherals.h"
+#include "ovms_partitions.h"
 
 std::string GetOVMSPartitionVersion(esp_partition_subtype_t t)
   {
@@ -153,6 +159,29 @@ std::string GetOVMSBuild()
   return build;
   }
 
+std::string GetOVMSProduct()
+  {
+  std::string product;
+
+  #ifdef CONFIG_OVMS_HW_BASE_3_0
+  product = std::string("v3.0");
+  #endif //#ifdef CONFIG_OVMS_HW_BASE_3_0
+
+  #ifdef CONFIG_OVMS_HW_BASE_3_1
+  esp_chip_info_t chip;
+  esp_chip_info(&chip);
+  if (chip.revision < 3)
+    { product = std::string("v3.1"); }
+  else
+    { product = std::string("v3.3"); }
+  #endif //#ifdef CONFIG_OVMS_HW_BASE_3_1
+
+  if (ovms_partition_table_get_type() == OVMS_FlashPartition_35)
+    { product.append("-5"); }
+
+  return product;
+  }
+
 std::string GetOVMSHardware()
   {
   std::string hardware("OVMS ");
@@ -165,6 +194,14 @@ std::string GetOVMSHardware()
   char buf[32]; sprintf(buf,"cores=%d ",chip.cores); hardware.append(buf);
   sprintf(buf,"rev=ESP32/%d",chip.revision); hardware.append(buf);
 
+#ifdef CONFIG_OVMS_COMP_CELLULAR
+  if (MyPeripherals->m_cellular_modem && MyPeripherals->m_cellular_modem->m_model != "auto")
+    {
+    hardware.append("; MODEM ");
+    hardware.append(MyPeripherals->m_cellular_modem->m_model);
+    }
+#endif
+
   return hardware;
   }
 
@@ -176,6 +213,8 @@ void Version(std::string event, void* data)
   std::string metric = GetOVMSVersion();
   metric.append(" (build ");
   metric.append(GetOVMSBuild());
+  metric.append(", product ");
+  metric.append(GetOVMSProduct());
   metric.append(")");
   StandardMetrics.ms_m_version->SetValue(metric.c_str());
 
@@ -201,4 +240,5 @@ VersionInit::VersionInit()
   using std::placeholders::_1;
   using std::placeholders::_2;
   MyEvents.RegisterEvent(TAG,"system.start", std::bind(&Version, _1, _2));
+  MyEvents.RegisterEvent(TAG,"system.modem.installed", std::bind(&Version, _1, _2));
   }

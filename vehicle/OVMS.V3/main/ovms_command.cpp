@@ -39,7 +39,9 @@ static const char *TAG = "command";
 #include <esp_log.h>
 #include <sys/time.h>
 #include <sys/types.h>
+#include <sys/stat.h>
 #include <dirent.h>
+#include <esp_timer.h>
 #include "freertos/FreeRTOS.h"
 #include "ovms_command.h"
 #include "ovms_config.h"
@@ -48,14 +50,24 @@ static const char *TAG = "command";
 #include "ovms_utils.h"
 #include "ovms_script.h"
 #include "buffered_shell.h"
+#include "background_shell.h"
 #include "log_buffers.h"
 #include "ovms_semaphore.h"
+#include "ovms_vfs.h"
 
 OvmsCommandApp MyCommandApp __attribute__ ((init_priority (1010)));
 
-bool CompareCharPtr::operator()(const char* a, const char* b)
+bool CompareCharPtr::operator()(const char* a, const char* b) const
   {
   return strcmp(a, b) < 0;
+  }
+bool CompareCharPtr::operator()(const std::string& a, const char* b) const
+  {
+  return strcmp(a.c_str(), b) < 0;
+  }
+bool CompareCharPtr::operator()(const std::string& a, const std::string& b) const
+  {
+  return a < b;
   }
 
 OvmsWriter::OvmsWriter()
@@ -68,10 +80,89 @@ OvmsWriter::OvmsWriter()
   m_insert = NULL;
   m_userData = NULL;
   m_monitoring = false;
+  m_termination = NULL;
+  m_termData = NULL;
   }
 
 OvmsWriter::~OvmsWriter()
   {
+  // Backstop: clean up any interactive command still bound to this writer.
+  // Consoles that own a transport must call this earlier (before freeing that
+  // transport); here it only guards writers that did not.
+  RunTerminationCallback();
+  }
+
+// Guards the termination registration against a follow-mode task that
+// self-exits (and frees itself) concurrently with a teardown check-and-stop
+// (see StopFollowModeTask). File-scope on purpose: the spinlock must not live
+// inside OvmsWriter, because releasing it after the sentinel clear would touch
+// the writer again — the sentinel store must be the task's last writer access.
+static portMUX_TYPE termination_mux = portMUX_INITIALIZER_UNLOCKED;
+
+void OvmsWriter::RegisterTerminationCallback(TerminationCallback cb, void* ctx)
+  {
+  // Context first, sentinel last: a reader testing m_termination must find
+  // m_termData already valid.
+  m_termData = ctx;
+  m_termination = cb;
+  }
+
+void OvmsWriter::DeregisterTerminationCallback(TerminationCallback cb)
+  {
+  // The critical section pairs with StopFollowModeTask(). Context is cleared
+  // first, sentinel last: pollers (HasTerminationCallback, HasFollowModeTask)
+  // read the sentinel unlocked and treat NULL as "all writer accesses done".
+  portENTER_CRITICAL(&termination_mux);
+  if (m_termination == cb)
+    {
+    m_termData = NULL;
+    m_termination = NULL;
+    }
+  portEXIT_CRITICAL(&termination_mux);
+  }
+
+void OvmsWriter::RunTerminationCallback()
+  {
+  // Invoked during console/writer teardown. Gives the active interactive
+  // command (if any) a chance to release resources / stop background tasks
+  // while this writer is still valid; the handler blocks until that is done.
+  // Idempotent: a follow-mode task clears its own registration before this
+  // returns, and the explicit clear afterwards makes repeat calls (e.g. a
+  // console destructor followed by the ~OvmsWriter backstop) a no-op.
+  TerminationCallback cb = m_termination;
+  void* data = m_termData;
+  if (cb == NULL)
+    return;
+  cb(this, data);
+  m_termData = NULL;
+  m_termination = NULL;
+  }
+
+bool OvmsWriter::HasFollowModeTask()
+  {
+  // True iff the active termination handler is OvmsCommandTask's, i.e. a
+  // follow-mode task is still running (it clears the registration as its last
+  // writer access before freeing itself). Sentinel test only — callers must
+  // not dereference the task; use StopFollowModeTask() for that.
+  return (m_termination == OvmsCommandTask::TerminationHandler);
+  }
+
+bool OvmsWriter::StopFollowModeTask()
+  {
+  // Atomically check for a bound follow-mode task and request it to stop.
+  // The task may self-exit (e.g. "vfs tail" losing its file) and free itself
+  // at any time, so the registration test and the stop request must be one
+  // unit: while the registration is held under the mux the task cannot have
+  // entered its deregistration yet, hence cannot have freed itself.
+  bool stopped = false;
+  portENTER_CRITICAL(&termination_mux);
+  if (m_termination == OvmsCommandTask::TerminationHandler)
+    {
+    ((OvmsCommandTask*) m_termData)->RequestStop();
+    stopped = true;
+    }
+  portEXIT_CRITICAL(&termination_mux);
+  return stopped;
   }
 
 void OvmsWriter::Exit()
@@ -112,9 +203,9 @@ OvmsCommand* OvmsCommandMap::FindUniquePrefix(const char* key)
   OvmsCommand* found = NULL;
   for (iterator it = begin(); it != end(); ++it)
     {
-    if (strncmp(it->first, key, len) == 0)
+    if (strncmp(it->first.c_str(), key, len) == 0)
       {
-      if (len == strlen(it->first))
+      if (len == it->first.length())
         {
         return it->second;
         }
@@ -133,7 +224,8 @@ OvmsCommand* OvmsCommandMap::FindUniquePrefix(const char* key)
 
 OvmsCommand* OvmsCommandMap::FindCommand(const char* key)
   {
-  iterator it = find(key);
+  std::string skey(key);
+  iterator it = find(skey);
   if (it == end())
     return NULL;
   else
@@ -150,34 +242,35 @@ char ** OvmsCommandMap::GetCompletion(OvmsWriter* writer, const char* token)
       {
       if (it->second->IsSecure() && !writer->IsSecure())
         continue;
-      if (strncmp(it->first, token, strlen(token)) == 0)
-        writer->SetCompletion(index++, it->first);
+      if (strncmp(it->first.c_str(), token, strlen(token)) == 0)
+        writer->SetCompletion(index++, it->first.c_str());
       }
     }
   return tokens;
   }
 
-OvmsCommand::OvmsCommand()
+OvmsCommand::OvmsCommand(OvmsCommandType type)
+  : m_execute(nullptr),
+    m_validate(nullptr),
+    m_min(0),
+    m_max(0),
+    m_secure(true),
+    m_parent(nullptr),
+    m_type(type)
   {
-  m_execute = NULL;
-  m_usage_template= "";
-  m_parent = NULL;
-  m_validate = NULL;
   }
 
 OvmsCommand::OvmsCommand(const char* name, const char* title, OvmsCommandExecuteCallback_t execute,
                          const char *usage, int min, int max, bool secure,
-                         OvmsCommandValidateCallback_t validate)
+                         OvmsCommandValidateCallback_t validate,
+                         OvmsCommandType type)
+   : m_name(name), m_title(title),
+     m_execute(execute), m_validate(validate),
+     m_usage_template(!usage ? "" : usage),
+     m_min(min), m_max(max), m_secure(secure),
+     m_parent(nullptr),
+     m_type(type)
   {
-  m_name = name;
-  m_title = title;
-  m_execute = execute;
-  m_usage_template= !usage ? "" : usage;
-  m_min = min;
-  m_max = max;
-  m_parent = NULL;
-  m_secure = secure;
-  m_validate = validate;
   }
 
 OvmsCommand::~OvmsCommand()
@@ -192,12 +285,24 @@ OvmsCommand::~OvmsCommand()
 
 const char* OvmsCommand::GetName()
   {
-  return m_name;
+  return m_name.c_str();
+  }
+
+std::string OvmsCommand::GetFullName()
+  {
+  if (m_parent == nullptr)
+    return GetName();
+
+  std::string res = m_parent->GetFullName();
+  if (!res.empty())
+    res += " ";
+  res += m_name;
+  return res;
   }
 
 const char* OvmsCommand::GetTitle()
   {
-  return m_title;
+  return m_title.c_str();
   }
 
 // Dynamic generation of "Usage:" messages.  Syntax of the usage template string:
@@ -217,24 +322,25 @@ void OvmsCommand::PutUsage(OvmsWriter* writer)
     {
     if (parent->m_validate)
       {
-      size_t len = strlen(parent->m_usage_template);
-      char* dollar = index(parent->m_usage_template, '$');
+      size_t len = parent->m_usage_template.length();
+      const char * usage = parent->m_usage_template.c_str();
+      char* dollar = index(usage, '$');
       if (dollar)
         {
-        len = dollar - parent->m_usage_template;
+        len = dollar - usage;
         if (len > 0 && *(dollar-1) == '[')
           --len;
         }
       else
         result.insert(pos, " ");
-      result.insert(pos, parent->m_usage_template, len);
+      result.insert(pos, usage, len);
       }
     result.insert(pos, " ");
     result.insert(pos, parent->m_name);
     }
   result += m_name;
   result += " ";
-  ExpandUsage(m_usage_template, writer, result);
+  ExpandUsage(m_usage_template.c_str(), writer, result);
   writer->puts(result.c_str());
   }
 
@@ -261,7 +367,7 @@ void OvmsCommand::ExpandUsage(const char* templ, OvmsWriter* writer, std::string
         result += it->first;
         result += " ";
         found = true;
-        child->ExpandUsage(child->m_usage_template, writer, result);
+        child->ExpandUsage(child->m_usage_template.c_str(), writer, result);
         }
       }
     if (result.size() == z)
@@ -313,7 +419,7 @@ void OvmsCommand::ExpandUsage(const char* templ, OvmsWriter* writer, std::string
       if (it != m_children.end() && (!it->second->m_secure || writer->m_issecure))
         {
         OvmsCommand* child = it->second;
-        child->ExpandUsage(child->m_usage_template, writer, result);
+        child->ExpandUsage(child->m_usage_template.c_str(), writer, result);
         }
       }
     else
@@ -326,17 +432,27 @@ void OvmsCommand::ExpandUsage(const char* templ, OvmsWriter* writer, std::string
 
 OvmsCommand* OvmsCommand::RegisterCommand(const char* name, const char* title, OvmsCommandExecuteCallback_t execute,
                                           const char *usage, int min, int max, bool secure,
-                                          OvmsCommandValidateCallback_t validate)
+                                          OvmsCommandValidateCallback_t validate,
+                                          OvmsCommandType type)
   {
   // Protect against duplicate registrations
   OvmsCommand* cmd = FindCommand(name);
   if (cmd == NULL)
     {
-    cmd = new OvmsCommand(name, title, execute, usage, min, max, secure, validate);
-    m_children[name] = cmd;
+    cmd = new OvmsCommand(name, title, execute, usage, min, max, secure, validate, type);
+    m_children[cmd->m_name] = cmd;
     cmd->m_parent = this;
     }
   return cmd;
+  }
+
+void OvmsCommand::UpdateCommand(const char *title, const char *usage, int min, int max, bool secure)
+  {
+  m_title = title;
+  m_usage_template = usage;
+  m_min = min;
+  m_max = max;
+  m_secure = secure;
   }
 
 bool OvmsCommand::UnregisterCommand(const char* name)
@@ -344,7 +460,7 @@ bool OvmsCommand::UnregisterCommand(const char* name)
   if (name == NULL)
     {
     // Unregister this command
-    return m_parent->UnregisterCommand(m_name);
+    return m_parent->UnregisterCommand(m_name.c_str());
     }
 
   // Unregister the specified child command
@@ -362,7 +478,7 @@ bool OvmsCommand::UnregisterCommand(const char* name)
     }
   }
 
-char ** OvmsCommand::Complete(OvmsWriter* writer, int argc, const char * const * argv)
+char ** OvmsCommand::Complete(OvmsWriter* writer, int argc, const char * const * argv, int &common_len, bool &finished)
   {
   writer->SetCompletion(0, NULL);       // Start with no completion tokens
   if (m_validate)
@@ -371,7 +487,7 @@ char ** OvmsCommand::Complete(OvmsWriter* writer, int argc, const char * const *
     if (argc > 0)
       used = m_validate(writer, this, argc > m_max ? m_max : argc, argv, true);
     if (used < 0 || used == argc)
-      return writer->GetCompletions();
+      return writer->GetCompletions(common_len, finished);
     argc -= used;
     argv += used;
     }
@@ -384,7 +500,7 @@ char ** OvmsCommand::Complete(OvmsWriter* writer, int argc, const char * const *
     {
     return writer->SetCompletion(0, NULL);
     }
-  return cmd->Complete(writer, argc-1, ++argv);
+  return cmd->Complete(writer, argc-1, ++argv, common_len, finished);
   }
 
 void OvmsCommand::Execute(int verbosity, OvmsWriter* writer, int argc, const char * const * argv)
@@ -401,6 +517,7 @@ void OvmsCommand::Execute(int verbosity, OvmsWriter* writer, int argc, const cha
   if (m_execute && (m_children.empty() || argc == 0))
     {
     //puts("Executing directly...");
+    writer->SetCommand(this);
     if (argc < m_min || argc > m_max || (argc > 0 && strcmp(argv[argc-1],"?")==0))
       {
       PutUsage(writer);
@@ -419,9 +536,10 @@ void OvmsCommand::Execute(int verbosity, OvmsWriter* writer, int argc, const cha
       int used = m_validate(writer, this, argc > m_max ? m_max : argc, argv, false);
       if (used < 0)
         {
+        writer->SetCommand(this);
         if (argc > 0 && strcmp(argv[argc-1],"?") != 0)
           writer->puts("Unrecognised command");
-	PutUsage(writer);
+        PutUsage(writer);
         return;
         }
       argc -= used;
@@ -430,6 +548,7 @@ void OvmsCommand::Execute(int verbosity, OvmsWriter* writer, int argc, const cha
     //puts("Looking for a matching command");
     if (argc <= 0)
       {
+      writer->SetCommand(this);
       if (m_execute)
         {
         if ((!m_secure)||(m_secure && writer->m_issecure))
@@ -444,8 +563,9 @@ void OvmsCommand::Execute(int verbosity, OvmsWriter* writer, int argc, const cha
       }
     if (strcmp(argv[0],"?")==0)
       {
+      writer->SetCommand(this);
       // Skip usage line if it's just the one-line list of children.
-      if (*m_usage_template || m_execute)
+      if (m_usage_template.empty() || m_execute)
         PutUsage(writer);
       // Show available commands
       int avail = 0;
@@ -453,7 +573,7 @@ void OvmsCommand::Execute(int verbosity, OvmsWriter* writer, int argc, const cha
         {
         if (it->second->IsSecure() && !writer->m_issecure)
           continue;
-        const char* k = it->first;
+        const char* k = it->first.c_str();
         const char* v = it->second->GetTitle();
         writer->printf("%-20.20s %s\n",k,v);
         ++avail;
@@ -465,11 +585,13 @@ void OvmsCommand::Execute(int verbosity, OvmsWriter* writer, int argc, const cha
     OvmsCommand* cmd = m_children.FindUniquePrefix(argv[0]);
     if (!cmd)
       {
+      writer->SetCommand(this);
       writer->puts("Unrecognised command");
       if (GetParent())    // No usage line for root command
         PutUsage(writer);
       return;
       }
+    // Continue in sub command:
     cmd->Execute(verbosity,writer,argc-1,++argv);
     }
   }
@@ -493,15 +615,15 @@ void OvmsCommand::Display(OvmsWriter* writer, int level)
   static const char* const end = spaces + len;
   if (level >= 0)
     {
-    const char* usage = m_usage_template;
+    const char* usage = m_usage_template.c_str();
     if (!usage)
-	usage = "NULL";
+      usage = "NULL";
     const char* p = usage;
     int quotes = 0;
     for ( ; *p; ++p)
       if (*p == '"')
         ++quotes;
-    char* m = (char*)malloc(p - m_usage_template + quotes + 1);
+    char* m = (char*)malloc(p - usage + quotes + 1);
     if (m)
       {
       char* q = m;
@@ -517,7 +639,7 @@ void OvmsCommand::Display(OvmsWriter* writer, int level)
     if (2*level > len)
       level = 0;
     writer->printf("\"%s%s\"\t\"%s\"\t\"%s\"\t%d\t%d\t%s\t%s\t%s\t%s\n",
-      end-2*level, m_name, m_title, usage, m_min, m_max, m_children.empty() ? "--" : "children",
+      end-2*level, m_name.c_str(), m_title.c_str(), usage, m_min, m_max, m_children.empty() ? "--" : "children",
       m_execute ? "execute" : "--", m_secure ? "secure" : "--", m_validate ? "validate" : "--");
     if (m)
       free(m);
@@ -640,6 +762,13 @@ typedef struct
   int tries;
   } PasswordContext;
 
+// Release the password prompt context if the session is closed while "enable"
+// is still waiting for input (the insert callback would otherwise leak it).
+void enableTerminate(OvmsWriter* writer, void* v)
+  {
+  delete (PasswordContext*)v;
+  }
+
 bool enableInsert(OvmsWriter* writer, void* v, char ch)
   {
   PasswordContext* pc = (PasswordContext*)v;
@@ -650,6 +779,7 @@ bool enableInsert(OvmsWriter* writer, void* v, char ch)
       {
       writer->SetSecure(true);
       writer->printf("\nSecure mode");
+      writer->DeregisterTerminationCallback(enableTerminate);
       delete pc;
       return false;
       }
@@ -657,6 +787,7 @@ bool enableInsert(OvmsWriter* writer, void* v, char ch)
       {
       writer->printf("\nError: %d incorrect password attempts", pc->tries);
       vTaskDelay(5000 / portTICK_PERIOD_MS);
+      writer->DeregisterTerminationCallback(enableTerminate);
       delete pc;
       return false;
       }
@@ -666,6 +797,7 @@ bool enableInsert(OvmsWriter* writer, void* v, char ch)
     }
   if (ch == 'C'-0100)
     {
+    writer->DeregisterTerminationCallback(enableTerminate);
     delete pc;
     return false;
     }
@@ -693,12 +825,110 @@ void enable(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc, const
     pc->tries = 0;
     writer->printf("Password:");
     writer->RegisterInsertCallback(enableInsert, pc);
+    writer->RegisterTerminationCallback(enableTerminate, pc);
     }
   }
 
 void disable(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc, const char* const* argv)
   {
   writer->SetSecure(false);
+  }
+
+void cmd_sleep(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc, const char* const* argv)
+  {
+  int milliseconds = atof(argv[0]) * 1000;
+  if (milliseconds >= 0)
+    vTaskDelay(pdMS_TO_TICKS(milliseconds));
+  }
+
+void cmd_echo(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc, const char* const* argv)
+  {
+  int i;
+  for (i = 0; i < argc; i++)
+    writer->puts(argv[i]);
+  if (!i)
+    writer->puts("");
+  }
+
+void cmd_run(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc, const char* const* argv)
+  {
+  int i;
+  int stacksize = CONFIG_OVMS_SYS_COMMAND_STACK_SIZE;
+  UBaseType_t priority = CONFIG_OVMS_SYS_COMMAND_PRIORITY;
+  char notify_mode = 'i';
+
+  // parse options:
+  for (i = 0; i < argc; i++)
+    {
+    if (argv[i][0] != '-')
+      break;
+    else if (argv[i][1] == 'n')
+      notify_mode = argv[i][2];
+    else if (argv[i][1] == 'S')
+      stacksize = atoi(argv[i]+2);
+    else if (argv[i][1] == 'P')
+      priority = atoi(argv[i]+2);
+    else
+      {
+      writer->printf("ERROR: unknown option: %s\n", argv[i]);
+      cmd->PutUsage(writer);
+      return;
+      }
+    }
+
+  // validate args:
+  if (i == argc)
+    {
+    writer->puts("ERROR: no command");
+    return;
+    }
+  if (stacksize < 512) stacksize = 512;
+  if (priority > 23) priority = 23;
+
+  // start background shell:
+  BackgroundShell* bs = new BackgroundShell("OVMS BgShell", verbosity, stacksize, priority);
+  if (bs)
+    {
+    bs->SetSecure(true); // safe to assume, the run command is only available in secure mode
+    bs->SetNotifyMode(notify_mode);
+    }
+  if (!bs || !bs->Init())
+    {
+    writer->puts("ERROR: out of memory");
+    return;
+    }
+
+  // send command(s) to background shell:
+  char quotechar = 0;
+  for (; i < argc; i++)
+    {
+    if (argv[i][0] == ';' && argv[i][1] == 0)
+      {
+      // translate single ';' into command separation:
+      bs->QueueChar('\n');
+      }
+    else
+      {
+      // quote argument if necessary:
+      if (strchr(argv[i], ' '))
+        {
+        quotechar = (strchr(argv[i], '"')) ? '\'' : '"';
+        bs->QueueChar(quotechar);
+        }
+      bs->QueueChars(argv[i]);
+      if (quotechar)
+        {
+        bs->QueueChar(quotechar);
+        quotechar = 0;
+        }
+      if (i < argc-1) bs->QueueChar(' ');
+      }
+    }
+  
+  // terminate background shell after last command:
+  bs->QueueChars("\nexit\n");
+  
+  writer->puts("Background execution started.");
   }
 
 #ifdef CONFIG_OVMS_SC_JAVASCRIPT_DUKTAPE
@@ -735,25 +965,32 @@ static duk_ret_t DukOvmsCommandRegister(duk_context *ctx)
   int linenumber = 0;
   MyDuktape.DukGetCallInfo(ctx, &filename, &linenumber, &function);
 
-  const char *fullcommand = duk_to_string(ctx,0);
-  const char *name = duk_to_string(ctx,1);
-  const char *title = duk_to_string(ctx,2);
-  const char *usage = duk_to_string(ctx,3);
-  uint32_t min = duk_is_number(ctx,4) ? duk_to_uint32(ctx,4) : 0;
-  uint32_t max = duk_is_number(ctx,5) ? duk_to_uint32(ctx,5) : 0;
+  const char *parent = duk_to_string(ctx,1);
+  const char *name = duk_to_string(ctx,2);
+  const char *title = duk_to_string(ctx,3);
+  const char *usage = duk_to_string(ctx,4);
+  uint32_t minarg = 0;
+  if (duk_is_number(ctx,5))
+   minarg = duk_to_uint32(ctx,5);
+  uint32_t maxarg = minarg;
+  if (duk_is_number(ctx,6)) {
+    maxarg = duk_to_uint32(ctx,6);
+    if (maxarg < minarg)
+      maxarg = minarg;
+  }
 
   MyDuktape.RegisterDuktapeConsoleCommand(
     ctx, 0,
     filename.c_str(),
-    fullcommand,
+    parent,
     name,
     title,
     usage,
-    min,
-    max);
+    minarg,
+    maxarg);
 
-  ESP_LOGD(TAG,"Duktape: Script %s %s:%d registered command %s/%s",
-      filename.c_str(), function.c_str(), linenumber, fullcommand, name);
+  ESP_LOGD(TAG,"Duktape: Script %s %s:%d registered command %s/%s (%" PRIu32 "<=nargs<=%" PRIu32 ")",
+      filename.c_str(), function.c_str(), linenumber, parent, name, minarg, maxarg);
 
   return 0;
   }
@@ -761,6 +998,7 @@ static duk_ret_t DukOvmsCommandRegister(duk_context *ctx)
 #endif // #ifdef CONFIG_OVMS_SC_JAVASCRIPT_DUKTAPE
 
 OvmsCommandApp::OvmsCommandApp()
+  : m_root(OvmsCommandType::SystemAllowUsrDir)
   {
   ESP_LOGI(TAG, "Initialising COMMAND (1010)");
 
@@ -768,6 +1006,7 @@ OvmsCommandApp::OvmsCommandApp()
   m_logfile_path = "";
   m_logfile_size = 0;
   m_logfile_maxsize = 0;
+  m_logfile_syncperiod = 3;
   m_logtask = NULL;
   m_logtask_queue = NULL;
   m_logtask_dropcnt = 0;
@@ -776,8 +1015,8 @@ OvmsCommandApp::OvmsCommandApp()
 
   m_root.RegisterCommand("help", "Ask for help", help, "", 0, 0, false);
   m_root.RegisterCommand("exit", "End console session", cmd_exit, "", 0, 0, false);
-  OvmsCommand* cmd_log = MyCommandApp.RegisterCommand("log","LOG framework", log_status, "", 0, 0, false);
-  cmd_log->RegisterCommand("file", "Start logging to specified file", log_file, "[<vfspath>]\nDefault: config log[file.path]", 0, 1);
+  OvmsCommand* cmd_log = m_root.RegisterCommand("log","LOG framework", log_status, "", 0, 0, false);
+  cmd_log->RegisterCommand("file", "Start logging to specified file", log_file, "[<vfspath>]\nDefault: config log[file.path]", 0, 1, true, vfs_file_validate);
   cmd_log->RegisterCommand("open", "Start file logging", log_open);
   cmd_log->RegisterCommand("close", "Stop file logging", log_close);
   cmd_log->RegisterCommand("status", "Show logging status", log_status);
@@ -794,12 +1033,26 @@ OvmsCommandApp::OvmsCommandApp()
   monitor->RegisterCommand("no", "Don't monitor log", log_monitor);
   m_root.RegisterCommand("enable","Enter secure mode (enable access to all commands)", enable, "[<password>]", 0, 1, false);
   m_root.RegisterCommand("disable","Leave secure mode (disable access to most commands)", disable);
+  m_root.RegisterCommand("sleep", "Script utility: pause execution", cmd_sleep,
+    "<seconds>\nFractions of seconds are supported, e.g. 0.2 = 200 ms", 1, 1);
+  m_root.RegisterCommand("echo", "Script utility: output text", cmd_echo,
+    "[<text>] […]\nOutputs up to 10 arguments as separate lines, just a newline if no text is given.", 0, 10);
+  m_root.RegisterCommand("run", "Run command(s) in background task", cmd_run,
+    "[-n<i|o|s>] [-S<stacksize>] [-P<priority>] <command…> [; <command…>]\n"
+    "Run command(s) in background task (log tag: 'bgshell'), send output via notification.\n"
+    "Use a single ';' to separate multiple commands.\n"
+    "Notification default mode (type) is 'info' (-ni), -ns = 'stream', -no = off.\n"
+    "Notification subtype scheme: 'cmd.full.command.name'\n"
+    "Default task stacksize is " STR(CONFIG_OVMS_SYS_COMMAND_STACK_SIZE)
+    ", default task priority is " STR(CONFIG_OVMS_SYS_COMMAND_PRIORITY) "."
+    , 1, 1000, true);
+
 
 #ifdef CONFIG_OVMS_SC_JAVASCRIPT_DUKTAPE
   ESP_LOGI(TAG, "Expanding DUKTAPE javascript engine");
   DuktapeObjectRegistration* dto = new DuktapeObjectRegistration("OvmsCommand");
   dto->RegisterDuktapeFunction(DukOvmsCommandExec, 1, "Exec");
-  dto->RegisterDuktapeFunction(DukOvmsCommandRegister, 6, "Register");
+  dto->RegisterDuktapeFunction(DukOvmsCommandRegister, 7, "Register");
   MyDuktape.RegisterDuktapeObject(dto);
 #endif // #ifdef CONFIG_OVMS_SC_JAVASCRIPT_DUKTAPE
   }
@@ -823,9 +1076,11 @@ void OvmsCommandApp::ConfigureLogging()
   }
 
 OvmsCommand* OvmsCommandApp::RegisterCommand(const char* name, const char* title, OvmsCommandExecuteCallback_t execute,
-                                             const char *usage, int min, int max, bool secure)
+                                             const char *usage, int min, int max, bool secure,
+                                             OvmsCommandValidateCallback_t validate,
+                                             OvmsCommandType type)
   {
-  return m_root.RegisterCommand(name, title, execute, usage, min, max, secure);
+  return m_root.RegisterCommand(name, title, execute, usage, min, max, secure, validate, type);
   }
 
 bool OvmsCommandApp::UnregisterCommand(const char* name)
@@ -839,7 +1094,21 @@ OvmsCommand* OvmsCommandApp::FindCommand(const char* name)
   return m_root.FindCommand(name);
   }
 
-OvmsCommand* OvmsCommandApp::FindCommandFullName(const char* name)
+OvmsCommand* OvmsCommandApp::CheckCreateUsr(const char* name, OvmsCommand *command)
+  {
+  bool name_empty = (!name) || (!*name);
+  if (command && command->GetType() == OvmsCommandType::SystemAllowUsrDir)
+    {
+    if ( name_empty|| strcmp(name, "usr") == 0)
+      {
+      return command->RegisterCommand("usr", "User Commands", nullptr, "", 0, 0, true, nullptr,
+          OvmsCommandType::SystemUsrDir);
+      }
+    }
+  return name_empty ? command : nullptr;
+  }
+
+OvmsCommand* OvmsCommandApp::FindCommandFullName(const char* name, bool allow_create_user)
   {
   OvmsCommand* found = &m_root;
   const char* p = name;
@@ -850,29 +1119,60 @@ OvmsCommand* OvmsCommandApp::FindCommandFullName(const char* name)
     if (d)
       {
       std::string command(p,0,d-p);
-      found = found->FindCommand(command.c_str());
+      auto curfound = found->FindCommand(command.c_str());
+      if ( !curfound )
+        {
+        if (allow_create_user)
+          return CheckCreateUsr(command.c_str(), found);
+        return nullptr;
+        }
       p = d+1;
+      found = curfound;
       }
     else
       {
-      found = found->FindCommand(p);
-      return found;
+      auto curfound = found->FindCommand(p);
+      if (allow_create_user)
+        {
+        if (curfound)
+          return CheckCreateUsr(nullptr, curfound);
+        else
+          return CheckCreateUsr(p, found);
+        }
+      return curfound;
       }
-    if (found==NULL) return found;
     }
 
+  if (allow_create_user)
+    return CheckCreateUsr(nullptr, found);
   return found;
   }
 
+
+/**
+ * Registry of active console instances (= log receivers)
+ */
 void OvmsCommandApp::RegisterConsole(OvmsWriter* writer)
   {
+  OvmsMutexLock consoles_lock(&m_consoles_mutex);
   m_consoles.insert(writer);
   }
 
 void OvmsCommandApp::DeregisterConsole(OvmsWriter* writer)
   {
+  OvmsMutexLock consoles_lock(&m_consoles_mutex);
   m_consoles.erase(writer);
   }
+
+
+/**
+ * OvmsCommandApp::Log: this is the central entry point for all log messages via the ESP log framework
+ *    (… called by ConsoleAsync::ConsoleLogger()
+ *     … registered by ConsoleAsync::Service() as the esp-idf log printf (via esp_log_set_vprintf()))
+ * 
+ * Log messages are stored in LogBuffers instances (shared memory pointer management),
+ *    with each listener decrementing the share count, last release freeing the log message.
+ */
 
 int OvmsCommandApp::Log(const char* fmt, ...)
   {
@@ -885,46 +1185,26 @@ int OvmsCommandApp::Log(const char* fmt, ...)
 
 int OvmsCommandApp::Log(const char* fmt, va_list args)
   {
-  LogBuffers* lb;
-  TaskHandle_t task = xTaskGetCurrentTaskHandle();
-  PartialLogs::iterator it = m_partials.find(task);
-  if (it == m_partials.end())
-    lb = new LogBuffers();
-  else
-    {
-    lb = it->second;
-    m_partials.erase(task);
-    }
+  // format & store the log message:
+  LogBuffers* lb = new LogBuffers();
+  assert(lb);
   int ret = LogBuffer(lb, fmt, args);
+
+  // send the log message to all registered consoles:
+  OvmsMutexLock consoles_lock(&m_consoles_mutex);
   lb->set(m_consoles.size());
   for (ConsoleSet::iterator it = m_consoles.begin(); it != m_consoles.end(); ++it)
     {
     (*it)->Log(lb);
     }
+
   return ret;
   }
 
-int OvmsCommandApp::LogPartial(const char* fmt, ...)
-  {
-  LogBuffers* lb;
-  TaskHandle_t task = xTaskGetCurrentTaskHandle();
-  PartialLogs::iterator it = m_partials.find(task);
-  if (it == m_partials.end())
-    {
-    lb = new LogBuffers();
-    m_partials[task] = lb;
-    }
-  else
-    {
-    lb = it->second;
-    }
-  va_list args;
-  va_start(args, fmt);
-  int ret = LogBuffer(lb, fmt, args);
-  va_end(args);
-  return ret;
-  }
-
+/**
+ * OvmsCommandApp::LogBuffer: internal printf utility for Log()
+ *    (format log message & add to LogBuffers instance)
+ */
 int OvmsCommandApp::LogBuffer(LogBuffers* lb, const char* fmt, va_list args)
   {
   char *buffer;
@@ -974,13 +1254,14 @@ int OvmsCommandApp::HexDump(const char* tag, const char* prefix, const char* dat
   return length;
   }
 
-char ** OvmsCommandApp::Complete(OvmsWriter* writer, int argc, const char * const * argv)
+char ** OvmsCommandApp::Complete(OvmsWriter* writer, int argc, const char * const * argv, int &common_len, bool &finished)
   {
-  return m_root.Complete(writer, argc, argv);
+  return m_root.Complete(writer, argc, argv, common_len, finished);
   }
 
 void OvmsCommandApp::Execute(int verbosity, OvmsWriter* writer, int argc, const char * const * argv)
   {
+  writer->SetCommand(nullptr);
   if (argc == 0)
     {
     writer->puts("Error: Empty command unrecognised");
@@ -1029,7 +1310,7 @@ void OvmsCommandApp::LogTask()
 
   // syncperiod: 0 = never, <0 = every n lines, >0 = after n/2 seconds idle
   uint32_t linecnt_synced = 0;
-  int syncperiod = MyConfig.GetParamValueInt("log", "file.syncperiod", 3);
+  int syncperiod = m_logfile_syncperiod;
   TickType_t timeout = (syncperiod<=0) ? portMAX_DELAY : pdMS_TO_TICKS(syncperiod*500);
 
   for (;;)
@@ -1065,12 +1346,13 @@ void OvmsCommandApp::LogTask()
             m_logtask_laststamp = stamp.tv_sec;
             // write timestamp:
             timeradd(&m_logtask_basetime, &stamp, &stamp);
-            struct tm* tmu = localtime(&stamp.tv_sec);
-            strftime(tb, sizeof(tb), "%Y-%m-%d %H:%M:%S", tmu);
+            struct tm tmu;
+            localtime_r(&stamp.tv_sec, &tmu);
+            strftime(tb, sizeof(tb), "%Y-%m-%d %H:%M:%S", &tmu);
             m_logfile_size += fwrite(tb, 1, strlen(tb), m_logfile);
             snprintf(tb, sizeof(tb), ".%03lu ", stamp.tv_usec / 1000);
             int len = strlen(tb);
-            strftime(tb+len, sizeof(tb)-len, "%Z ", tmu);
+            strftime(tb+len, sizeof(tb)-len, "%Z ", &tmu);
             m_logfile_size += fwrite(tb, 1, strlen(tb), m_logfile);
             }
           // write log entry:
@@ -1142,6 +1424,8 @@ void OvmsCommandApp::LogTask()
   m_logtask = NULL;
   if (cmd.type == LogTaskCmd::LTC_Exit && cmd.data.cmdack)
     cmd.data.cmdack->Give();
+  uint32_t minstackfree = uxTaskGetStackHighWaterMark(NULL);
+  ESP_LOGD(TAG, "LogTask done, min stack free=%u", minstackfree);
   vTaskDelete(NULL);
   }
 
@@ -1285,7 +1569,8 @@ bool OvmsCommandApp::CycleLogfile()
 
   char ts[20];
   time_t tm = time(NULL);
-  strftime(ts, sizeof(ts), ".%Y%m%d-%H%M%S", localtime(&tm));
+  struct tm timeinfo;
+  strftime(ts, sizeof(ts), ".%Y%m%d-%H%M%S", localtime_r(&tm, &timeinfo));
   std::string archpath = m_logfile_path;
   archpath.append(ts);
   if (rename(m_logfile_path.c_str(), archpath.c_str()) == 0)
@@ -1430,6 +1715,8 @@ void OvmsCommandApp::ExpireTask(void* data)
   int keepdays = MyConfig.GetParamValueInt("log", "file.keepdays", 30);
   MyCommandApp.ExpireLogFiles(0, NULL, keepdays);
   MyCommandApp.m_expiretask = 0;
+  uint32_t minstackfree = uxTaskGetStackHighWaterMark(NULL);
+  ESP_LOGD(TAG, "ExpireTask done, min stack free=%u", minstackfree);
   vTaskDelete(NULL);
   }
 
@@ -1441,9 +1728,9 @@ void OvmsCommandApp::ShowLogStatus(int verbosity, OvmsWriter* writer)
     "  Log file path    : %s\n"
     "  Current size     : %.1f kB\n"
     "  Cycle size       : %u kB\n"
-    "  Cycle count      : %u\n"
-    "  Dropped messages : %u\n"
-    "  Messages logged  : %u\n"
+    "  Cycle count      : %" PRIu32 "\n"
+    "  Dropped messages : %" PRIu32 "\n"
+    "  Messages logged  : %" PRIu32 "\n"
     "  Total fsync time : %.1f s\n"
     , m_consoles.size()
     , m_logfile ? "active" : "inactive"
@@ -1478,21 +1765,24 @@ void OvmsCommandApp::EventHandler(std::string event, void* data)
     {
     int keepdays = MyConfig.GetParamValueInt("log", "file.keepdays", 30);
     time_t utm = time(NULL);
-    struct tm* ltm = localtime(&utm);
-    if (keepdays && ltm->tm_hour == 0 && !m_expiretask)
+    struct tm ltm;
+    localtime_r(&utm, &ltm);
+    if (keepdays && ltm.tm_hour == 0 && !m_expiretask)
       xTaskCreatePinnedToCore(ExpireTask, "OVMS ExpireLogs", 4096, NULL, 0, &m_expiretask, CORE(1));
     }
   }
 
 void OvmsCommandApp::ReadConfig()
   {
+  auto lock = MyConfig.Lock();
   OvmsConfigParam* param = MyConfig.CachedParam("log");
+  if (!param) return;
 
   // configure log levels:
   std::string level = MyConfig.GetParamValue("log", "level");
   if (!level.empty())
     SetLoglevel("*", level);
-  for (auto const& kv : param->m_map)
+  for (auto const& kv : param->m_instances)
     {
     if (startsWith(kv.first, "level.") && !kv.second.empty())
       SetLoglevel(kv.first.substr(6), kv.second);
@@ -1500,6 +1790,7 @@ void OvmsCommandApp::ReadConfig()
 
   // configure log file:
   m_logfile_maxsize = MyConfig.GetParamValueInt("log", "file.maxsize", 1024);
+  m_logfile_syncperiod = MyConfig.GetParamValueInt("log", "file.syncperiod", 3);
   if (MyConfig.GetParamValueBool("log", "file.enable", false) == true)
     SetLogfile(MyConfig.GetParamValue("log", "file.path"));
   }
@@ -1511,7 +1802,7 @@ void OvmsCommandApp::Display(OvmsWriter* writer)
 
 
 OvmsCommandTask::OvmsCommandTask(int _verbosity, OvmsWriter* _writer, OvmsCommand* _cmd, int _argc, const char* const* _argv)
-  : TaskBase(_cmd->GetName(), CONFIG_OVMS_SYS_COMMAND_STACK_SIZE)
+  : TaskBase(_cmd->GetName(), CONFIG_OVMS_SYS_COMMAND_STACK_SIZE, CONFIG_OVMS_SYS_COMMAND_PRIORITY)
   {
   m_state = OCS_Init;
 
@@ -1543,8 +1834,13 @@ bool OvmsCommandTask::Run()
     case OCS_RunLoop:
       // start task:
       writer->RegisterInsertCallback(Terminator, (void*) this);
+      // Register the termination handler before Instantiate() so a console
+      // tearing down can never miss the task (it could otherwise start, finish
+      // and deregister itself before we registered it).
+      writer->RegisterTerminationCallback(TerminationHandler, (void*) this);
       if (!Instantiate())
         {
+        writer->DeregisterTerminationCallback(TerminationHandler);
         delete this;
         return false;
         }
@@ -1571,6 +1867,9 @@ OvmsCommandTask::~OvmsCommandTask()
   if (m_state == OCS_StopRequested)
     writer->puts("^C");
   writer->DeregisterInsertCallback(Terminator);
+  // Must be the last access to writer: it releases a console blocked in
+  // RunTerminationCallback(), which may then free the writer.
+  writer->DeregisterTerminationCallback(TerminationHandler);
   if (argv)
     {
     for (int i=0; i < argc; i++)
@@ -1584,4 +1883,83 @@ bool OvmsCommandTask::Terminator(OvmsWriter* writer, void* userdata, char ch)
   if (ch == 3) // Ctrl-C
     ((OvmsCommandTask*) userdata)->m_state = OCS_StopRequested;
   return true;
+  }
+
+void OvmsCommandTask::TerminationHandler(OvmsWriter* writer, void* userdata)
+  {
+  // Called on the console's teardown task when the session is closing while a
+  // follow-mode (OCS_RunLoop) task is still running. Ask it to stop, then wait
+  // until it has fully exited: ~OvmsCommandTask deregisters this handler as its
+  // last access to the writer, so once the registration is cleared the task can
+  // no longer dereference the writer. Cooperative stop+join (no vTaskDelete) so
+  // the task is never force-killed mid-write. userdata is deliberately not
+  // dereferenced — the task may have self-exited and freed itself since the
+  // handler was looked up; StopFollowModeTask() revalidates atomically.
+  if (!writer->StopFollowModeTask())
+    return;
+  while (writer->HasTerminationCallback(TerminationHandler))
+    vTaskDelay(pdMS_TO_TICKS(20));
+  }
+
+bool option_completer_t::check_param(char param, bool has_more)
+  {
+
+  bool found = false;
+  for (int idx = 0; idx < (m_argc-1); ++idx)
+    {
+    const char *cur = m_argv[idx];
+    if (cur[0] == '-' && cur[1] == param)
+      {
+      found = true;
+      break;
+      }
+    }
+  const char *last_arg = m_argv[m_argc-1];
+  if (last_arg[0] == '-')
+    {
+    char ch = last_arg[1];
+    if (!m_complete)
+      {
+      if (ch == param)
+        {
+        m_valid = true;
+        m_found_param = true;
+        return true;
+        }
+      }
+    else if (!ch)
+      {
+      if (!found)
+        {
+        char complete[3];
+        complete[0] = '-';
+        complete[1] = param;
+        complete[2] = '\0';
+        m_writer->SetCompletion(m_complete_idx++, complete, !has_more);
+        m_found_param = true;
+        }
+      }
+    else if (ch == param)
+      {
+      m_writer->SetCompletion(m_complete_idx++, last_arg, false);
+      m_found_param = true;
+      found = true;
+      }
+    }
+
+  return found;
+  }
+
+int option_completer_t::param_index()
+  {
+  if (m_argv[m_argc-1][0] == '-')
+    return -1; // the current argc is a '-' option parameter
+
+  int final_posn = m_argc-1;
+  for (int idx = 0; idx < (m_argc-1); ++idx)
+    {
+    if (m_argv[idx][0] == '-')
+      --final_posn;
+    }
+  return final_posn;
   }

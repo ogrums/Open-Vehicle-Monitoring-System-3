@@ -34,6 +34,7 @@
 #include <map>
 #include <vector>
 #include <string>
+#include <memory>
 #include "can.h"
 #include "ovms_events.h"
 #include "ovms_config.h"
@@ -42,22 +43,14 @@
 #include "metrics_standard.h"
 #include "ovms_mutex.h"
 #include "ovms_semaphore.h"
+#include "vehicle_common.h"
+#ifdef CONFIG_OVMS_COMP_POLLER
+#include "vehicle_poller.h"
+#endif
 
 using namespace std;
 struct DashboardConfig;
 
-
-// ISO TP:
-//  (see https://en.wikipedia.org/wiki/ISO_15765-2)
-
-#define ISOTP_FT_SINGLE                 0
-#define ISOTP_FT_FIRST                  1
-#define ISOTP_FT_CONSECUTIVE            2
-#define ISOTP_FT_FLOWCTRL               3
-
-// Protocol variant:
-#define ISOTP_STD                       0     // standard addressing (11 bit IDs)
-#define ISOTP_EXTADR                    1     // extended addressing (19 bit IDs)
 
 // OBD2/UDS Polling types supported:
 //  (see https://en.wikipedia.org/wiki/OBD-II_PIDs
@@ -70,79 +63,61 @@ struct DashboardConfig;
 // alternatively to the single PID in the poll_pid_t.args field, which extends the pid by a data
 // length and up to 6 data bytes. A common example is reading a DTC info, the service has an
 // 8 bit PID (subtype) and depending on the subtype 1-4 additional parameter bytes:
-// const OvmsVehicle::poll_pid_t twizy_poll_default[] = {
-//  { TXID, RXID, VEHICLE_POLL_TYPE_READDTC, {.args={ PID, DATALEN, DATA1, … }}, { 0, 10, 60, 0 }, 0 },
-//  …
-// See OvmsVehicleRenaultTwizy::ObdRequest() for an example on how to send dynamic requests
-// with additional arguments.
+//  { TXID, RXID, POLLTYPE, {.args={ PID, DATALEN, DATA1, … }}, {…TIMES…}, 0, ISOTP_STD }
+// 
+// Since version 3.2.016-140 the poller supports multi-frame requests and adds a more versatile way
+// to pass additional arguments / TX data of up to 4095 bytes using the new 'xargs' union member,
+// which takes a data length and a pointer to an uint8_t array. The xargs.tag member needs to
+// be set to POLL_TXDATA for this.
+// 
+// Use the utility macro POLL_PID_DATA (see below) to create poll_pid_t entries like this:
+//  { TXID, RXID, POLLTYPE, POLL_PID_DATA(PID, DATASTRING), {…TIMES…}, 0, ISOTP_STD }
+// 
+// DATASTRING is a C string for ease of use, the terminating NUL char is excluded by the macro.
+// To pass hexadecimal values, simply define them by '\x..', example:
+//  POLL_PID_DATA(0x21D4, "\x0F\x02\0x00\xAB\xCD")
+// 
+// The poller automatically uses a single or multi frame request as needed.
+// 
+// See OvmsVehicle::PollSingleRequest() on how to send dynamic requests with additional arguments.
+// 
+// Since version 3.3.006 the poll cycle timing can be shifted by up to 255 seconds per state.
+// To define shifted poll intervals, use the new 'ts' union member in place of the interval
+// array. Example/template:
+//  { TXID, RXID, TYPE, PID, {.ts={ {…TIMES…}, {…SHIFTS…} }}, 0, ISOTP_STD }
+// Notes:
+// - shifts start over at the max_ticker cycle overrun reset (3600 seconds)
+// - shifts with cycle=0 translate to once per max_ticker cycle (at the shift offset)
+// 
+// VWTP_20: this protocol implements the VW (VAG) specific "TP 2.0", which establishes
+// OSI layer 5 communication channels to devices (ECU modules) via a CAN gateway.
+// On VWTP_20 poll entries, simply set the TXID to the gateway base ID (normally 0x200)
+// and the RXID to the logical 8 bit ECU ID you want to address.
+// TP 2.0 transports standard OBD/UDS requests, so everything else works the same way
+// as with ISO-TP.
+// 
+// VW TP 2.0 poll entry examples:
+//   // TXID, RXID,  TYPE,    PID,      TIMES,  BUS,  PROT
+//   { 0x200, 0x1f,  0x10,   0x89,  {…times…},    0,  VWTP_20 }
+//   { 0x200, 0x1f,  0x22, 0x04a1,  {…times…},    0 , VWTP_20 }
+// 
+// VW gateways currently do not support multiple open channels. To minimize connection
+// overhead for successive polls to an ECU, the VWTP_20 engine keeps an idle connection open
+// until the keepalive timeout occurs. So you should try to arrange your polls in interval
+// blocks/sequences to the same devices if possible.
+// 
+// To explicitly close a VWTP_20 channel, send a poll (any type) to RXID 0, that just
+// closes the channel (ECU ID 0 is an invalid destination):
+//   { 0x200,    0,     0,      0,  {…times…},    0 , VWTP_20 }
 
+// Define for Debug of battery monitor internal states.
+// Debug tool: Probably don't need it for production
+// #define OVMS_DEBUG_BATTERYMON
 
-#define VEHICLE_POLL_TYPE_NONE          0x00
-
-// OBD (ISO 15031) service identifiers supported:
-#define VEHICLE_POLL_TYPE_OBDIICURRENT  0x01 // Mode 01 "current data" (8 bit PID)
-#define VEHICLE_POLL_TYPE_OBDIIFREEZE   0x02 // Mode 02 "freeze frame data" (8 bit PID)
-#define VEHICLE_POLL_TYPE_READ_ERDTC    0x03 // Mode 03 read emission-related DTC (no PID)
-#define VEHICLE_POLL_TYPE_CLEAR_ERDTC   0x04 // Mode 04 clear/reset emission-related DTC (no PID)
-#define VEHICLE_POLL_TYPE_READOXSTEST   0x05 // Mode 05 read oxygen sensor monitoring test results (16 bit PID)
-#define VEHICLE_POLL_TYPE_READOBMTEST   0x06 // Mode 06 read on-board monitoring test results (8 bit PID)
-#define VEHICLE_POLL_TYPE_READ_DCERDTC  0x07 // Mode 07 read driving cycle emission-related DTC (no PID)
-#define VEHICLE_POLL_TYPE_REQOBUCTRL    0x08 // Mode 08 request on-board unit control (8 bit PID)
-#define VEHICLE_POLL_TYPE_OBDIIVEHICLE  0x09 // Mode 09 "vehicle information" (8 bit PID)
-#define VEHICLE_POLL_TYPE_READ_PERMDTC  0x0A // Mode 0A read permanent (cleared) DTC (no PID)
-
-// UDS (ISO 14229) service identifiers supported:
-#define VEHICLE_POLL_TYPE_OBDIISESSION  0x10 // UDS: Diagnostic Session Control (8 bit PID)
-#define VEHICLE_POLL_TYPE_TESTERPRESENT 0x3E // UDS: TesterPresent (8 bit PID)
-#define VEHICLE_POLL_TYPE_SECACCESS     0x27 // UDS: SecurityAccess (8 bit PID)
-#define VEHICLE_POLL_TYPE_COMCONTROL    0x28 // UDS: CommunicationControl (8 bit PID)
-#define VEHICLE_POLL_TYPE_ECURESET      0x11 // UDS: ECUReset (8 bit PID)
-#define VEHICLE_POLL_TYPE_CLEARDTC      0x14 // UDS: ClearDiagnosticInformation (no PID)
-#define VEHICLE_POLL_TYPE_READDTC       0x19 // UDS: ReadDTCInformation (8 bit PID)
-#define VEHICLE_POLL_TYPE_OBDIIEXTENDED 0x22 // UDS: ReadDataByIdentifier (16 bit PID) (legacy alias for READDATA)
-#define VEHICLE_POLL_TYPE_READDATA      0x22 // UDS: ReadDataByIdentifier (16 bit PID)
-#define VEHICLE_POLL_TYPE_READMEMORY    0x23 // UDS: ReadMemoryByAddress (no PID)
-#define VEHICLE_POLL_TYPE_READSCALING   0x24 // UDS: ReadScalingDataByIdentifier (16 bit PID)
-#define VEHICLE_POLL_TYPE_WRITEDATA     0x2E // UDS: WriteDataByIdentifier (16 bit PID)
-#define VEHICLE_POLL_TYPE_WRITEMEMORY   0x3D // UDS: WriteMemoryByAddress (8 bit PID)
-#define VEHICLE_POLL_TYPE_IOCONTROL     0x2F // UDS: InputOutputControlByIdentifier (16 bit PID)
-
-// Other service identifiers supported:
-#define VEHICLE_POLL_TYPE_OBDII_1A      0x1A // Custom: Mode 1A (8 bit PID)
-#define VEHICLE_POLL_TYPE_OBDIIGROUP    0x21 // Custom: Read data by 8 bit PID
-
-// Utils:
-#define POLL_TYPE_HAS_16BIT_PID(type) \
-  ((type) == VEHICLE_POLL_TYPE_READDATA || \
-   (type) == VEHICLE_POLL_TYPE_READSCALING || \
-   (type) == VEHICLE_POLL_TYPE_WRITEDATA || \
-   (type) == VEHICLE_POLL_TYPE_IOCONTROL || \
-   (type) == VEHICLE_POLL_TYPE_READOXSTEST)
-#define POLL_TYPE_HAS_NO_PID(type) \
-  ((type) == VEHICLE_POLL_TYPE_CLEARDTC || \
-   (type) == VEHICLE_POLL_TYPE_READMEMORY || \
-   (type) == VEHICLE_POLL_TYPE_READ_ERDTC || \
-   (type) == VEHICLE_POLL_TYPE_CLEAR_ERDTC || \
-   (type) == VEHICLE_POLL_TYPE_READ_DCERDTC || \
-   (type) == VEHICLE_POLL_TYPE_READ_PERMDTC)
-#define POLL_TYPE_HAS_8BIT_PID(type) \
-  (!POLL_TYPE_HAS_NO_PID(type) && !POLL_TYPE_HAS_16BIT_PID(type))
-
-// OBD/UDS Negative Response Code
-#define UDS_RESP_TYPE_NRC               0x7F  // see ISO 14229 Annex A.1
-#define UDS_RESP_NRC_RCRRP              0x78  // … requestCorrectlyReceived-ResponsePending
-
-// Number of polling states supported
-#define VEHICLE_POLL_NSTATES            4
-
-// Macro for poll_pid_t termination
-#define POLL_LIST_END                   { 0, 0, 0x00, 0x00, { 0, 0, 0 }, 0, 0 }
-
-// PollSingleRequest specific result codes:
-#define POLLSINGLE_OK                   0 
-#define POLLSINGLE_TIMEOUT              -1
-#define POLLSINGLE_TXFAILURE            -2
-
+#ifdef OVMS_DEBUG_BATTERYMON
+// Extra verbose debuuging of battery monitor.
+// #define OVMS_DEBUG_BATTERYMON_VERBOSE
+#endif
 
 // Standard MSG protocol commands:
 
@@ -183,10 +158,93 @@ struct DashboardConfig;
 #define BMS_DEFTHR_TWARN                2.00    // [°C]
 #define BMS_DEFTHR_TALERT               3.00    // [°C]
 
+enum class OvmsStatus : short {
+  OK = 0,
+  Warn = 1,
+  Alert = 2
+};
+inline bool operator<(OvmsStatus lhs, OvmsStatus rhs) {
+  return static_cast<short>(lhs) < static_cast<short>(rhs);
+}
+
+enum class OvmsBatteryState { Unknown, Normal, Charging, ChargingDip, ChargingBlip, Blip, Dip, Low };
+
+// 12V/Aux Battery monitor: The aim is to detect 'dips' (voltage dipping down) and 'blips' (voltage 'blipping' up),
+// as well as 'charging' states and 'low voltage'.
+// This is used to wake up the 'Ping' cycle and do some polling to detect what's going on.  This prevents us from
+// keeping the power-hungry modules from being kept awake and draining the 12V battery (in 3h)
+struct OvmsBatteryMon {
+public:
+  static const int32_t def_charge_threshold = 14000; // over 14.0v is 'Charging'
+  static const int32_t def_low_threshold    = 11500; // Under 11.5v is 'Low'
+private:
+  static const uint8_t long_count = 8;
+  static const uint8_t short_count = 2;
+
+  static const int32_t entry_mult       =  1000;
+  static const int32_t blip_threshold   =   250; // cur is > 0.25v over average is 'Blip'
+  static const int32_t dip_threshold    =  -170; // cur is < 0.17v under average is 'Dip'
+  static const int32_t chdip_threshold  =   -90; // cur is < 0.09v under average while charging is 'ChargeDip'
+  static const int32_t chblip_threshold =   100; // cur is > 0.1v over average while charing is  is 'ChargeBlip'
+
+  average_util_t<int32_t,long_count>  m_long_avg;
+  average_util_t<int32_t,short_count>  m_short_avg;
+
+  mutable bool m_dirty;
+  mutable bool m_to_notify;
+
+  // Last calculated state
+  mutable OvmsBatteryState m_lastState;
+  mutable int32_t m_diff_last;
+
+  // Parameters
+  int32_t m_low_threshold;
+  int32_t m_charge_threshold;
+
+public:
+  OvmsBatteryMon();
+
+  OvmsBatteryState calc_state(int32_t &diff_last) const;
+  OvmsBatteryState calc_state() const
+    {
+    int32_t diff_ign;
+    return calc_state(diff_ign);
+    }
+
+  void set_thresholds(float low_thresh, float charge_thresh)
+    {
+    if (low_thresh > 0)
+      m_low_threshold = lroundf(entry_mult * low_thresh);
+    if (charge_thresh > 0)
+      m_charge_threshold = lroundf(entry_mult * charge_thresh);
+    m_dirty = true;
+    }
+
+  // Add a voltage to the smoothed averages
+  void add(float voltage);
+
+  // Calculate state and return true if changed
+  bool checkStateChange();
+
+  // Current State (update and return)
+  OvmsBatteryState state() const;
+
+  std::string to_string() const;
+
+  float average_lastf() const;
+  float diff_lastf() const;
+  float average_long() const;
+
+  float low_threshold() const;
+  float charge_threshold() const;
+
+  static const char *state_code(OvmsBatteryState state);
+};
 
 class OvmsVehicle : public InternalRamAllocated
   {
   friend class OvmsVehicleFactory;
+  friend class OvmsVehicleSignal;
 
   public:
     OvmsVehicle();
@@ -195,9 +253,6 @@ class OvmsVehicle : public InternalRamAllocated
     virtual const char* VehicleType();
 
   protected:
-    QueueHandle_t m_rxqueue;
-    TaskHandle_t m_rxtask;
-    bool m_registeredlistener;
     bool m_autonotifications;
     bool m_ready;
 
@@ -210,19 +265,56 @@ class OvmsVehicle : public InternalRamAllocated
   private:
     void VehicleTicker1(std::string event, void* data);
     void VehicleConfigChanged(std::string event, void* data);
-    void PollerSend(bool fromTicker);
-    void PollerReceive(CAN_frame_t* frame, uint32_t msgid);
-
+    void PollRunFinishedNotify(canbus* bus, void *data);
+    void PollerStateTickerNotify(canbus* bus, void *data);
   protected:
+    // Signal poller
+    void PausePolling();
+    void ResumePolling();
+    void PollSetState(uint8_t state, canbus* bus = nullptr);
+#ifdef CONFIG_OVMS_COMP_POLLER
+    void PollSetPidList(canbus* bus, const OvmsPoller::poll_pid_t* plist);
+    void PollSetPidList( const OvmsPoller::poll_pid_t* plist)
+      {
+      PollSetPidList(m_poll_bus_default, plist);
+      }
+    OvmsPoller::VehicleSignal *GetPollerSignal();
+
+    int PollSingleRequest(canbus*  bus, uint32_t txid, uint32_t rxid,
+                      uint8_t polltype, uint16_t pid, const std::string &payload, std::string& response,
+                      int timeout_ms=3000, uint8_t protocol=ISOTP_STD);
+    int PollSingleRequest(canbus* bus, uint32_t txid, uint32_t rxid,
+                      std::string request, std::string& response,
+                      int timeout_ms=3000, uint8_t protocol=ISOTP_STD);
+    int PollSingleRequest(canbus* bus, uint32_t txid, uint32_t rxid,
+                      uint8_t polltype, uint16_t pid, std::string& response,
+                      int timeout_ms=3000, uint8_t protocol=ISOTP_STD);
+
+    // Poller configuration
+
+    void PollSetThrottling(uint8_t sequence_max)
+      {
+      MyPollers.PollSetThrottling(sequence_max);
+      }
+    void PollSetTicker(uint16_t tick_time_ms, uint8_t secondary_ticks = 0);
+
+    void PollSetResponseSeparationTime(uint8_t septime);
+    void PollSetChannelKeepalive(uint16_t keepalive_seconds);
+    void PollSetTimeBetweenSuccess(uint16_t tick_between_ms);
+#endif
+
+    uint8_t GetBusNo(canbus* bus);
+    canbus *GetBus(uint8_t busno);
+  protected:
+    virtual void PollRunFinished(canbus* bus);
+
     virtual void IncomingFrameCan1(CAN_frame_t* p_frame);
     virtual void IncomingFrameCan2(CAN_frame_t* p_frame);
     virtual void IncomingFrameCan3(CAN_frame_t* p_frame);
     virtual void IncomingFrameCan4(CAN_frame_t* p_frame);
 
   protected:
-    virtual void PollerStateTicker();
-    virtual void IncomingPollReply(canbus* bus, uint16_t type, uint16_t pid, uint8_t* data, uint8_t length, uint16_t mlremain);
-    virtual void IncomingPollError(canbus* bus, uint16_t type, uint16_t pid, uint16_t code);
+    virtual void PollerStateTicker(canbus *bus);
 
   protected:
     int m_minsoc;            // The minimum SOC level before alert
@@ -250,9 +342,55 @@ class OvmsVehicle : public InternalRamAllocated
     virtual bool SetBrakelight(int on);     // … hardware control method (override for non MAX7317 control)
 
   protected:
+    virtual void CalculateRangeSpeed();     // Derive momentary range gain/loss speed in kph
+
+  private:
+    // Only access through Ticker Thread.
+    OvmsBatteryMon m_aux_battery_mon;
+    bool m_aux_enabled;
+
+    void Check12vState();
+  public:
+    void EnableAuxMonitor();
+    void EnableAuxMonitor(float low_thresh, float charge_thresh);
+    void DisableAuxMonitor() { m_aux_enabled = false; }
+
+  protected:
+    int m_last_drivetime;                   // duration of current/most recent drive [s]
+    int m_last_parktime;                    // duration of current/most recent parking period [s]
+    int m_last_chargetime;                  // duration of current/most recent charge [s]
+    int m_last_gentime;                     // duration of current/most recent generator run [s]
+
+    // Scheduled schedulede state tracking
+    int m_precondition_last_triggered_day;    // Last day schedule was triggered (0-6, Sun-Sat, -1=never)
+    int m_precondition_last_triggered_hour;   // Last hour schedule was triggered (0-23, -1=never)
+    int m_precondition_last_triggered_min;    // Last minute schedule was triggered (0-59, -1=never)
+    bool m_climate_restart;                   // Climate duration restart
+    int m_climate_restart_ticker;             // Ticker to suppress repeated climate starts
+
+    float m_drive_startsoc;                 // SOC at drive start (vehicle.on)
+    float m_drive_startrange;               // Range estimation at drive start (vehicle.on)
+    float m_drive_startaltitude;            // Altitude at drive start (vehicle.on)
+    time_t m_drive_starttime;               // Time at drive start (vehicle.on)
+    uint32_t m_drive_speedcnt;              // Driving speed average data
+    double m_drive_speedsum;                // Driving speed average data
+    uint32_t m_drive_accelcnt;              // Driving acceleration average data
+    double m_drive_accelsum;                // Driving acceleration average data
+    uint32_t m_drive_decelcnt;              // Driving deceleration average data
+    double m_drive_decelsum;                // Driving deceleration average data
+    double m_inv_energyused;                // Driving motor energy sum
+    double m_inv_energyrecd;                // Driving recupered energy sum
+    uint32_t m_inv_reftime;                 // last time inverter(motor) power was measured
+    float m_inv_refpower;                   // last inverter(motor) power
+
+  protected:
+
     uint32_t m_ticker;
     int m_12v_ticker;
+    int m_12v_low_ticker;
+    int m_12v_shutdown_ticker;
     int m_chargestate_ticker;
+    int m_vehicleon_ticker;
     int m_vehicleoff_ticker;
     int m_idle_ticker;
     virtual void Ticker1(uint32_t ticker);
@@ -265,6 +403,7 @@ class OvmsVehicle : public InternalRamAllocated
   protected:
     virtual void NotifyChargeState();
     virtual void NotifyChargeStart();
+    virtual void NotifyChargeTopOff();
     virtual void NotifyHeatingStart();
     virtual void NotifyChargeStopped();
     virtual void NotifyChargeDone();
@@ -276,9 +415,13 @@ class OvmsVehicle : public InternalRamAllocated
     virtual void NotifyAlarmStopped();
     virtual void Notify12vCritical();
     virtual void Notify12vRecovered();
+    virtual void Notify12vShutdown();
     virtual void NotifyMinSocCritical();
     virtual void NotifyVehicleIdling();
+    virtual void NotifyVehicleOn();
     virtual void NotifyVehicleOff();
+
+    void NotifyVehicleAux12vState(OvmsBatteryState new_state, const OvmsBatteryMon &monitor);
 
   protected:
     virtual void NotifyGenState();
@@ -286,6 +429,7 @@ class OvmsVehicle : public InternalRamAllocated
   protected:
     virtual void NotifyGridLog();
     virtual void NotifyTripLog();
+    virtual void NotifyTripReport();
 
   protected:
     virtual int GetNotifyVehicleStateDelay(const std::string& state) { return 3; }
@@ -304,10 +448,18 @@ class OvmsVehicle : public InternalRamAllocated
     virtual void NotifiedVehicleChargePilotOff() {}
     virtual void NotifiedVehicleChargeTimermodeOn() {}
     virtual void NotifiedVehicleChargeTimermodeOff() {}
+    virtual void NotifiedVehicleGenStart() {}
+    virtual void NotifiedVehicleGenStop() {}
+    virtual void NotifiedVehicleGenPilotOn() {}
+    virtual void NotifiedVehicleGenPilotOff() {}
+    virtual void NotifiedVehicleGenTimermodeOn() {}
+    virtual void NotifiedVehicleGenTimermodeOff() {}
     virtual void NotifiedVehicleAux12vOn() {}
     virtual void NotifiedVehicleAux12vOff() {}
     virtual void NotifiedVehicleCharge12vStart() {}
     virtual void NotifiedVehicleCharge12vStop() {}
+    virtual void NotifiedVehicleAux12vStateChanged(OvmsBatteryState new_state, const OvmsBatteryMon &monitor) {}
+
     virtual void NotifiedVehicleLocked() {}
     virtual void NotifiedVehicleUnlocked() {}
     virtual void NotifiedVehicleValetOn() {}
@@ -316,11 +468,18 @@ class OvmsVehicle : public InternalRamAllocated
     virtual void NotifiedVehicleHeadlightsOff() {}
     virtual void NotifiedVehicleAlarmOn() {}
     virtual void NotifiedVehicleAlarmOff() {}
+    virtual void NotifiedVehicleGear(int gear) {}
+    virtual void NotifiedVehicleDrivemode(int drivemode) {}
     virtual void NotifiedVehicleChargeMode(const char* m) {}
     virtual void NotifiedVehicleChargeState(const char* s) {}
+    virtual void NotifiedVehicleChargeType(const std::string& state) {}
     virtual void NotifiedVehicleGenState(const std::string& state) {}
+    virtual void NotifiedVehicleGenType(const std::string& state) {}
+    virtual void NotifiedOBD2ECUStart() {}
+    virtual void NotifiedOBD2ECUStop() {}
 
   protected:
+    uint32_t m_valet_last_alarm;
     virtual void ConfigChanged(OvmsConfigParam* param);
     virtual void MetricModified(OvmsMetric* metric);
     virtual void CalculateEfficiency();
@@ -332,11 +491,8 @@ class OvmsVehicle : public InternalRamAllocated
     virtual void Status(int verbosity, OvmsWriter* writer);
 
   protected:
-    void RegisterCanBus(int bus, CAN_mode_t mode, CAN_speed_t speed, dbcfile* dbcfile = NULL);
-    bool PinCheck(char* pin);
-
-  public:
-    virtual void RxTask();
+    void RegisterCanBus(int bus, CAN_mode_t mode, CAN_speed_t speed, dbcfile* dbcfile = NULL, bool autoPoweroff = true);
+    bool PinCheck(const char* pin);
 
   public:
     typedef enum
@@ -352,6 +508,12 @@ class OvmsVehicle : public InternalRamAllocated
       Range = 3,
       Performance = 4
       } vehicle_mode_t;
+    enum class vehicle_bms_status_t
+      {
+      Both,
+      Voltage,
+      Temperature
+      };
 
   public:
     vehicle_mode_t VehicleModeKey(const std::string code);
@@ -378,103 +540,79 @@ class OvmsVehicle : public InternalRamAllocated
 #endif // #ifdef CONFIG_OVMS_COMP_TPMS
 
   public:
-    virtual std::vector<std::string> GetTpmsLayout();
+    virtual std::vector<std::string> GetTpmsLayout();       // override to customize TPMS wheel layout
+    virtual std::vector<std::string> GetTpmsLayoutNames();  // override to customize TPMS wheel layout
+    virtual bool UsesTpmsSensorMapping() { return false; }  // return true if using m_tpms_index[]
 
   protected:
     uint32_t m_tpms_lastcheck;              // monotonictime of last TPMS alert check
     std::vector<short> m_tpms_laststate;    // last TPMS alert state for change detection
+    std::vector<int> m_tpms_index;          // TPMS wheel sensor index mapping via config vehicle tpms.<wheelcode>
+                                            // (corresponding to GetTpmsLayout(), default FL=0,FR=1,RL=2,RR=3)
 
   protected:
     virtual void NotifyTpmsAlerts();
 
   public:
     virtual vehicle_command_t CommandStat(int verbosity, OvmsWriter* writer);
+    virtual vehicle_command_t CommandStatTrip(int verbosity, OvmsWriter* writer);
     virtual vehicle_command_t ProcessMsgCommand(std::string &result, int command, const char* args);
+    
+    // Scheduled schedulede
+    virtual void CheckPreconditionSchedule();
 
   public:
     virtual bool SetFeature(int key, const char* value);
     virtual const std::string GetFeature(int key);
 
-  public:
-    typedef struct
-      {
-      uint32_t txmoduleid;                      // transmission CAN ID (address), 0x7df = OBD2 broadcast
-      uint32_t rxmoduleid;                      // expected response CAN ID or 0 for broadcasts
-      uint16_t type;                            // UDS poll type / OBD2 "mode", see VEHICLE_POLL_TYPE_…
-      union
-        {
-        uint16_t pid;                           // PID (shortcut for requests w/o payload)
-        struct
-          {
-          uint16_t pid;                         // PID for requests with additional payload
-          uint8_t datalen;                      // payload length
-          uint8_t data[6];                      // payload data
-          } args;
-        };
-      uint16_t polltime[VEHICLE_POLL_NSTATES];  // poll intervals in seconds for used poll states
-      uint8_t  pollbus;                         // 0 = default CAN bus from PollSetPidList(), 1…4 = specific
-      uint8_t  protocol;                        // ISOTP_STD / ISOTP_EXTADR
-      } poll_pid_t;
+#ifdef CONFIG_OVMS_COMP_POLLER
+    /** Provide link from the poller back to the parent OvmsVehicle implementation.
+      */
+    class OvmsVehicleSignal : public OvmsPoller::VehicleSignal {
+    private:
+      OvmsVehicle *m_parent;
+    public:
+      OvmsVehicleSignal( OvmsVehicle *parent);
 
+      // Signals for vehicle.
+
+      void IncomingPollReply(const OvmsPoller::poll_job_t &job, uint8_t* data, uint8_t length) override;
+      void IncomingPollError(const OvmsPoller::poll_job_t &job, int32_t code) override;
+      void IncomingPollTxCallback(const OvmsPoller::poll_job_t &job, bool success) override;
+
+      bool Ready() const override;
+    };
+#endif
+
+#ifdef CONFIG_OVMS_COMP_POLLER
   protected:
-    OvmsRecMutex      m_poll_mutex;           // Concurrency protection for recursive calls
-    uint8_t           m_poll_state;           // Current poll state
-    canbus*           m_poll_bus;             // Bus to poll on
+    bool HasPollList(canbus* bus = nullptr);
+
     canbus*           m_poll_bus_default;     // Bus default to poll on
-    const poll_pid_t* m_poll_plist;           // Head of poll list
-    const poll_pid_t* m_poll_plcur;           // Current position in poll list
-    uint32_t          m_poll_ticker;          // Polling ticker
-    uint8_t           m_poll_protocol;        // ISOTP_STD / ISOTP_EXTADR
-    uint32_t          m_poll_moduleid_sent;   // ModuleID last sent
-    uint32_t          m_poll_moduleid_low;    // Expected response moduleid low mark
-    uint32_t          m_poll_moduleid_high;   // Expected response moduleid high mark
-    uint16_t          m_poll_type;            // Expected type
-    uint16_t          m_poll_pid;             // Expected PID
-    uint16_t          m_poll_ml_remain;       // Bytes remaining for ML poll
-    uint16_t          m_poll_ml_offset;       // Offset of ML poll
-    uint16_t          m_poll_ml_frame;        // Frame number for ML poll
-    uint8_t           m_poll_wait;            // Wait counter for a reply from a sent poll or bytes remaining.
-                                              // Gets set = 2 when a poll is sent OR when bytes are remaining after receiving.
-                                              // Gets set = 0 when a poll is received.
-                                              // Gets decremented with every second/tick in PollerSend().
-                                              // PollerSend() aborts when > 0.
-                                              // Why set = 2: When a poll gets send just before the next ticker occurs
-                                              //              PollerSend() decrements to 1 and doesn't send the next poll.
-                                              //              Only when the reply doesn't get in until the next ticker occurs
-                                              //              PollserSend() decrements to 0 and abandons the outstanding reply (=timeout)
 
-  private:
-    uint8_t           m_poll_sequence_max;    // Polls allowed to be sent in sequence per time tick (second), default 1, 0 = no limit
-    uint8_t           m_poll_sequence_cnt;    // Polls already sent in the current time tick (second)
-    uint8_t           m_poll_fc_septime;      // Flow control separation time for multi frame responses
-
-  private:
-    OvmsRecMutex      m_poll_single_mutex;    // PollSingleRequest() concurrency protection
-    std::string*      m_poll_single_rxbuf;    // … response buffer
-    int               m_poll_single_rxerr;    // … response error code (NRC) / TX failure code
-    OvmsSemaphore     m_poll_single_rxdone;   // … response done (ok/error)
+    // Polling Response
+    virtual void IncomingPollReply(const OvmsPoller::poll_job_t &job, uint8_t* data, uint8_t length);
+    virtual void IncomingPollError(const OvmsPoller::poll_job_t &job, int32_t code);
+    virtual void IncomingPollTxCallback(const OvmsPoller::poll_job_t &job, bool success);
+#endif
 
   protected:
-    void PollSetPidList(canbus* bus, const poll_pid_t* plist);
-    void PollSetState(uint8_t state);
-    void PollSetThrottling(uint8_t sequence_max);
-    void PollSetResponseSeparationTime(uint8_t septime);
-    int PollSingleRequest(canbus* bus, uint32_t txid, uint32_t rxid,
-                      std::string request, std::string& response,
-                      int timeout_ms=100, uint8_t protocol=ISOTP_STD);
-    int PollSingleRequest(canbus* bus, uint32_t txid, uint32_t rxid,
-                      uint8_t polltype, uint16_t pid, std::string& response,
-                      int timeout_ms=100, uint8_t protocol=ISOTP_STD);
+#ifdef CONFIG_OVMS_COMP_POLLER
+    OvmsVehicleSignal*m_pollsignal;
+    uint8_t           m_poll_state;           // Current poll state
+    void PollRequest(canbus* bus, const std::string &name, const std::shared_ptr<OvmsPoller::PollSeriesEntry> &series);
+    void RemovePollRequest(canbus* bus, const std::string &name);
+    void IncomingRxFrame(const CAN_frame_t &frame);
+#else
+    // These are required in lieu of using the OvmsPoller queue.
+    static void OvmsVehicleTask(void *pvParameters);
+    void VehicleTask();
+    QueueHandle_t m_vqueue;
+    TaskHandle_t  m_vtask;
 
-  private:
-    CanFrameCallback  m_poll_txcallback;      // Poller CAN TxCallback
-    uint32_t          m_poll_txmsgid;         // Poller last TX CAN ID (frame MsgID)
-
-  private:
-    void PollerTxCallback(const CAN_frame_t* frame, bool success);
-  protected:
-    virtual void IncomingPollTxCallback(canbus* bus, uint32_t txid, uint16_t type, uint16_t pid, bool success);
-
+    bool m_autopoweroff[VEHICLE_MAXBUSSES];
+#endif
+    void SendIncomingFrame(const CAN_frame_t *frame);
 
   // BMS helpers
   protected:
@@ -482,7 +620,7 @@ class OvmsVehicle : public InternalRamAllocated
     float* m_bms_vmins;                       // BMS minimum voltages seen (since reset)
     float* m_bms_vmaxs;                       // BMS maximum voltages seen (since reset)
     float* m_bms_vdevmaxs;                    // BMS maximum voltage deviations seen (since reset)
-    short* m_bms_valerts;                     // BMS voltage deviation alerts (since reset)
+    OvmsStatus* m_bms_valerts;                // BMS voltage deviation alerts (since reset)
     int m_bms_valerts_new;                    // BMS new voltage alerts since last notification
     int m_bms_vstddev_cnt;                    // BMS internal stddev counter
     float m_bms_vstddev_avg;                  // BMS internal stddev average
@@ -491,7 +629,7 @@ class OvmsVehicle : public InternalRamAllocated
     float* m_bms_tmins;                       // BMS minimum temperatures seen (since reset)
     float* m_bms_tmaxs;                       // BMS maximum temperatures seen (since reset)
     float* m_bms_tdevmaxs;                    // BMS maximum temperature deviations seen (since reset)
-    short* m_bms_talerts;                     // BMS temperature deviation alerts (since reset)
+    OvmsStatus* m_bms_talerts;                // BMS temperature deviation alerts (since reset)
     int m_bms_talerts_new;                    // BMS new temperature alerts since last notification
     bool m_bms_has_temperatures;              // True if BMS has a complete set of temperature values
     std::vector<bool> m_bms_bitset_v;         // BMS tracking: true if corresponding voltage set
@@ -537,8 +675,21 @@ class OvmsVehicle : public InternalRamAllocated
     void BmsGetCellDefaultThresholdsVoltage(float* warn, float* alert, float* maxgrad=NULL, float* maxsddev=NULL);
     void BmsGetCellDefaultThresholdsTemperature(float* warn, float* alert);
     void BmsResetCellStats();
-    virtual void BmsStatus(int verbosity, OvmsWriter* writer);
+    virtual void BmsStatus(int verbosity, OvmsWriter* writer, vehicle_bms_status_t statusmode);
     virtual bool FormatBmsAlerts(int verbosity, OvmsWriter* writer, bool show_warnings);
+    bool BmsCheckChangeCellArrangementVoltage(int readings, int readingspermodule = 0);
+    bool BmsCheckChangeCellArrangementTemperature(int readings, int readingspermodule = 0);
+
+  protected:
+    bool m_is_shutdown;
+  public:
+    void StartingUp();
+    void ShuttingDown();
+    virtual bool IsShutdown();
+    std::string BatteryMonStat()
+    {
+      return m_aux_battery_mon.to_string();
+    }
   };
 
 template<typename Type> OvmsVehicle* CreateVehicle()
@@ -564,7 +715,14 @@ class OvmsVehicleFactory
     OvmsVehicle *m_currentvehicle;
     std::string m_currentvehicletype;
     map_vehicle_t m_vmap;
+    // Any vehicle modules still waiting to be shut down.
+    // Yes, having multiple vehicle modules watiting to finish
+    // shutdown is unlikely and may produce slightly weird
+    // results ... but they should actually be in the final stages
+    // so should be safer this way anyway
+    std::list<OvmsVehicle*> m_pending_shutdown;
 
+    void DoClearVehicle( bool clearName, bool sendEvent, bool wait);
   public:
     template<typename Type>
     short RegisterVehicle(const char* VehicleType, const char* VehicleName = "")
@@ -590,23 +748,42 @@ class OvmsVehicleFactory
     static void vehicle_status(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc, const char* const* argv);
     static void vehicle_wakeup(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc, const char* const* argv);
     static void vehicle_homelink(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc, const char* const* argv);
-    static void vehicle_climatecontrol(int verbosity, OvmsWriter* writer, bool on);
+
+    static void vehicle_climatecontrol(int verbosity, OvmsWriter* writer, bool on);    
     static void vehicle_climatecontrol_on(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc, const char* const* argv);
     static void vehicle_climatecontrol_off(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc, const char* const* argv);
+    static void vehicle_climate_schedule_set(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc, const char* const* argv);
+    static void vehicle_climate_schedule_list(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc, const char* const* argv);
+    static void vehicle_climate_schedule_clear(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc, const char* const* argv);
+    static void vehicle_climate_schedule_copy(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc, const char* const* argv);
+    static void vehicle_climate_schedule_enable(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc, const char* const* argv);
+    static void vehicle_climate_schedule_disable(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc, const char* const* argv);
+    static void vehicle_climate_schedule_status(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc, const char* const* argv);
+
     static void vehicle_lock(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc, const char* const* argv);
     static void vehicle_unlock(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc, const char* const* argv);
     static void vehicle_valet(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc, const char* const* argv);
     static void vehicle_unvalet(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc, const char* const* argv);
+    static void vehicle_aux(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc, const char* const* argv);
+    static void vehicle_aux_monitor(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc, const char* const* argv);
+    static void vehicle_aux_monitor_enable(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc, const char* const* argv);
+    static void vehicle_aux_monitor_disable(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc, const char* const* argv);
+
     static void vehicle_charge_mode(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc, const char* const* argv);
     static void vehicle_charge_current(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc, const char* const* argv);
     static void vehicle_charge_start(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc, const char* const* argv);
     static void vehicle_charge_stop(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc, const char* const* argv);
     static void vehicle_charge_cooldown(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc, const char* const* argv);
     static void vehicle_stat(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc, const char* const* argv);
+    static void vehicle_stat_trip(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc, const char* const* argv);
+
     static void bms_status(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc, const char* const* argv);
     static void bms_reset(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc, const char* const* argv);
     static void bms_alerts(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc, const char* const* argv);
     static void obdii_request(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc, const char* const* argv);
+
+    void EventSystemShuttingDown(std::string event, void* data);
+    void EventTicker1ShuttingDown(std::string event, void* data);
 
 #ifdef CONFIG_OVMS_SC_JAVASCRIPT_DUKTAPE
   protected:
@@ -625,6 +802,10 @@ class OvmsVehicleFactory
     static duk_ret_t DukOvmsVehicleStopCharge(duk_context *ctx);
     static duk_ret_t DukOvmsVehicleStartCooldown(duk_context *ctx);
     static duk_ret_t DukOvmsVehicleStopCooldown(duk_context *ctx);
+    static duk_ret_t DukOvmsVehicleObdRequest(duk_context *ctx);
+    static duk_ret_t DukOvmsVehicleAuxMonEnable(duk_context *ctx);
+    static duk_ret_t DukOvmsVehicleAuxMonDisable(duk_context *ctx);
+    static duk_ret_t DukOvmsVehicleAuxMonStatus(duk_context *ctx);
 #endif // CONFIG_OVMS_SC_JAVASCRIPT_DUKTAPE
   };
 

@@ -33,18 +33,31 @@ static const char *TAG = "events";
 
 #include <string.h>
 #include <stdio.h>
-#include <esp_event_loop.h>
 #include <esp_task_wdt.h>
 #include "ovms_module.h"
 #include "ovms_events.h"
 #include "ovms_command.h"
 #include "ovms_script.h"
 #include "ovms_boot.h"
+#if ESP_IDF_VERSION_MAJOR >= 4
+#include <esp_netif_types.h>
+#include <esp_eth_com.h>
+#endif
+#if ESP_IDF_VERSION_MAJOR >= 5
+#include <esp_wifi_types.h>
+#endif
+
+#ifdef CONFIG_OVMS_COMP_OTA
 #include "ovms_ota.h"
+#endif
+
+#if CONFIG_OVMS_HW_EVENT_QUEUE_SIZE < 80
+#error "CONFIG ERROR: OVMS_HW_EVENT_QUEUE_SIZE needs to be >= 80"
+#endif
 
 OvmsEvents MyEvents __attribute__ ((init_priority (1200)));
 
-typedef void (*event_signal_done_fn)(const char* event, void* data);
+static void CheckQueueOverflow(const char* from, char* event);
 
 bool EventMap::GetCompletion(OvmsWriter* writer, const char* token) const
   {
@@ -103,7 +116,7 @@ void event_status(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc,
     writer->printf("Currently dispatching:\n");
     writer->printf("  Event: %s\n",MyEvents.m_current_event.c_str());
     writer->printf("  To:    %s\n",cbe->m_caller.c_str());
-    writer->printf("  For:   %u second(s)\n",monotonictime-MyEvents.m_current_started);
+    writer->printf("  For:   %" PRIu32 " second(s)\n",monotonictime-MyEvents.m_current_started);
     }
   }
 
@@ -146,15 +159,22 @@ void event_raise(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc, 
 
   for (int i=0; i<argc; i++)
     {
-    if (argv[i][0]=='-' && argv[i][1]=='d')
+    if (argv[i][0] == '-')
+      {
+      if (argv[i][1] != 'd')
+        {
+        cmd->PutUsage(writer);
+        return;
+        }
       delay_ms = atol(argv[i]+2);
+      }
     else
       event = argv[i];
     }
 
   if (delay_ms)
     {
-    writer->printf("Raising event in %u ms: %s\n", delay_ms, event.c_str());
+    writer->printf("Raising event in %" PRIu32 " ms: %s\n", delay_ms, event.c_str());
     MyEvents.SignalEvent(event, NULL, (size_t)0, delay_ms);
     }
   else
@@ -192,7 +212,12 @@ OvmsEvents::OvmsEvents()
   m_trace = false;
 #endif // #ifdef CONFIG_OVMS_DEV_DEBUGEVENTS
 
+#if ESP_IDF_VERSION_MAJOR >= 4
+  ESP_ERROR_CHECK(esp_event_loop_create_default());
+  ESP_ERROR_CHECK(esp_event_handler_instance_register(ESP_EVENT_ANY_BASE, ESP_EVENT_ANY_ID, ReceiveSystemEvent, (void*)this, &event_handler_instance));
+#else
   ESP_ERROR_CHECK(esp_event_loop_init(ReceiveSystemEvent, (void*)this));
+#endif
 
   // Register our commands
   OvmsCommand* cmd_event = MyCommandApp.RegisterCommand("event","EVENT framework", event_status, "", 0, 0, false);
@@ -216,6 +241,10 @@ OvmsEvents::OvmsEvents()
 
 OvmsEvents::~OvmsEvents()
   {
+#if ESP_IDF_VERSION_MAJOR >= 4
+  ESP_ERROR_CHECK(esp_event_handler_instance_unregister(ESP_EVENT_ANY_BASE, ESP_EVENT_ANY_ID, event_handler_instance));
+  ESP_ERROR_CHECK(esp_event_loop_delete_default());
+#endif
   }
 
 void OvmsEvents::EventTask()
@@ -232,8 +261,20 @@ void OvmsEvents::EventTask()
         {
         case EVENT_none:
           break;
+        case EVENT_addhandler:
+          HandleQueueAddHandler(&msg);
+          break;
+        case EVENT_removehandlers:
+          HandleQueueRemoveHandlers(&msg);
+          break;
         case EVENT_signal:
           m_current_event = msg.body.signal.event;
+          HandleQueueSignalEvent(&msg);
+          esp_task_wdt_reset(); // Reset WATCHDOG timer for this task
+          m_current_event.clear();
+          break;
+        case EVENT_phasedsignal:
+          m_current_event = msg.body.phasedsignal.event;
           HandleQueueSignalEvent(&msg);
           esp_task_wdt_reset(); // Reset WATCHDOG timer for this task
           m_current_event.clear();
@@ -244,10 +285,12 @@ void OvmsEvents::EventTask()
       }
     else
       {
+#ifdef CONFIG_OVMS_COMP_OTA
       // Timeout on xQueueReceive: ignore during OTA flash job:
       OvmsMutexLock m_lock(&MyOTA.m_flashing, 0);
       if (!m_lock.IsLocked())
         continue;
+#endif
       // …no OTA flashing in progress => abort:
       ESP_LOGE(TAG, "EventTask: [QueueTimeout] timer service / ticker timer has died => aborting");
       m_current_event = "[QueueTimeout]";
@@ -257,6 +300,12 @@ void OvmsEvents::EventTask()
       abort();
       }
     }
+  }
+
+bool OvmsEvents::IsEventsTask()
+  {
+  // Return TRUE if the currently running task is the OVMS Events task
+  return (xTaskGetCurrentTaskHandle() == m_taskid);
   }
 
 void OvmsEvents::HandleQueueSignalEvent(event_queue_t* msg)
@@ -270,38 +319,64 @@ void OvmsEvents::HandleQueueSignalEvent(event_queue_t* msg)
       ESP_LOGD(TAG, "Signal(%s)",m_current_event.c_str());
     }
 
-  auto k = m_map.find(m_current_event);
-  if (k != m_map.end())
+  if (msg->type == EVENT_phasedsignal)
     {
-    EventCallbackList* el = k->second;
-    if (el)
+    msg->body.phasedsignal.phasefn(msg->body.phasedsignal.event, msg->body.phasedsignal.data,
+      EVPH_PreCallbackLoop, &msg->body.phasedsignal.phasedata);
+    }
+
+  // Run callbacks:
+    {
+    OvmsRecMutexLock lock(&m_map_mutex);
+
+    // run callbacks registered specifically for the event:
+    auto k = m_map.find(m_current_event);
+    if (k != m_map.end())
       {
-      for (EventCallbackList::iterator itc=el->begin(); itc!=el->end(); ++itc)
+      EventCallbackList* el = k->second;
+      if (el)
         {
-        m_current_started = monotonictime;
-        m_current_callback = *itc;
-        m_current_callback->m_callback(m_current_event, msg->body.signal.data);
-        m_current_callback = NULL;
+        for (EventCallbackList::iterator itc=el->begin(); itc!=el->end(); ++itc)
+          {
+          m_current_started = monotonictime;
+          m_current_callback = *itc;
+          if (m_current_callback->m_callback)
+            {
+            m_current_callback->m_callback(m_current_event, msg->body.signal.data);
+            }
+          m_current_callback = NULL;
+          }
+        }
+      }
+
+    // run callbacks registered for any event:
+    k = m_map.find("*");
+    if (k != m_map.end())
+      {
+      EventCallbackList* el = k->second;
+      if (el)
+        {
+        for (EventCallbackList::iterator itc=el->begin(); itc!=el->end(); ++itc)
+          {
+          m_current_started = monotonictime;
+          m_current_callback = *itc;
+          if (m_current_callback->m_callback)
+            {
+            m_current_callback->m_callback(m_current_event, msg->body.signal.data);
+            }
+          m_current_callback = NULL;
+          }
         }
       }
     }
 
-  k = m_map.find("*");
-  if (k != m_map.end())
+  if (msg->type == EVENT_phasedsignal)
     {
-    EventCallbackList* el = k->second;
-    if (el)
-      {
-      for (EventCallbackList::iterator itc=el->begin(); itc!=el->end(); ++itc)
-        {
-        m_current_started = monotonictime;
-        m_current_callback = *itc;
-        m_current_callback->m_callback(m_current_event, msg->body.signal.data);
-        m_current_callback = NULL;
-        }
-      }
+    msg->body.phasedsignal.phasefn(msg->body.phasedsignal.event, msg->body.phasedsignal.data,
+      EVPH_PostCallbackLoop, &msg->body.phasedsignal.phasedata);
     }
 
+  // Run scripts:
   m_current_started = monotonictime;
   MyScripts.EventScript(m_current_event, msg->body.signal.data);
 
@@ -310,15 +385,53 @@ void OvmsEvents::HandleQueueSignalEvent(event_queue_t* msg)
 
 void OvmsEvents::FreeQueueSignalEvent(event_queue_t* msg)
   {
-  if (msg->body.signal.donefn != NULL)
+  if (msg->type == EVENT_phasedsignal)
     {
-    msg->body.signal.donefn(msg->body.signal.event, msg->body.signal.data);
+    msg->body.phasedsignal.phasefn(msg->body.phasedsignal.event, msg->body.phasedsignal.data,
+      EVPH_FreeData, &msg->body.phasedsignal.phasedata);
+    free(msg->body.phasedsignal.event);
     }
-  free(msg->body.signal.event);
+  else // msg->type == EVENT_signal
+    {
+    if (msg->body.signal.donesemaphore != NULL)
+      {
+      msg->body.signal.donesemaphore->Give();
+      }
+    if (msg->body.signal.donefn != NULL)
+      {
+      msg->body.signal.donefn(msg->body.signal.event, msg->body.signal.data);
+      }
+    free(msg->body.signal.event);
+    }
   }
+
 
 void OvmsEvents::RegisterEvent(std::string caller, std::string event, EventCallback callback)
   {
+  // To guarantee a newly registered handler will never be called for the current event
+  // if registered from within an event callback, adding the handler is always delegated
+  // to the EventTask:
+
+  event_queue_t msg = {};
+  msg.type = EVENT_addhandler;
+  msg.body.addhandler.event = strdup(event.c_str());
+  msg.body.addhandler.handler = new EventCallbackEntry(caller, callback);
+
+  if (xQueueSend(m_taskqueue, &msg, 0) != pdTRUE)
+    {
+    CheckQueueOverflow("RegisterEvent", msg.body.addhandler.event);
+    free(msg.body.addhandler.event);
+    delete msg.body.addhandler.handler;
+    }
+  }
+
+void OvmsEvents::HandleQueueAddHandler(event_queue_t* msg)
+  {
+  // EventTask command EVENT_addhandler
+  std::string event = msg->body.addhandler.event;
+
+  OvmsRecMutexLock lock(&m_map_mutex);
+
   auto k = m_map.find(event);
   if (k == m_map.end())
     {
@@ -327,16 +440,69 @@ void OvmsEvents::RegisterEvent(std::string caller, std::string event, EventCallb
     }
   if (k == m_map.end())
     {
-    ESP_LOGE(TAG, "Problem registering event %s for caller %s",event.c_str(),caller.c_str());
-    return;
+    ESP_LOGE(TAG, "Problem registering event %s for caller %s", event.c_str(),
+      msg->body.addhandler.handler->m_caller.c_str());
+    free(msg->body.addhandler.event);
+    delete msg->body.addhandler.handler;
     }
-
-  EventCallbackList *el = k->second;
-  el->push_back(new EventCallbackEntry(caller,callback));
+  else
+    {
+    EventCallbackList *el = k->second;
+    el->push_back(msg->body.addhandler.handler);
+    free(msg->body.addhandler.event);
+    }
   }
+
 
 void OvmsEvents::DeregisterEvent(std::string caller)
   {
+  // We need to invalidate all registered handlers in a first pass, to allow this
+  // being called from within a callback (ie within HandleQueueSignalEvent).
+  // Actual deletion of the handlers is then delegated to the EventTask.
+
+  // !! Invalidation of handlers must only be done when running within the events context,
+  //    to avoid potential deadlocks with remote command calls implying a deregistration and
+  //    concurrently executing event handlers needing to lock Mongoose (like server v3):
+  if (xTaskGetCurrentTaskHandle() == m_taskid)
+    {
+    OvmsRecMutexLock lock(&m_map_mutex);
+    EventMap::iterator itm=m_map.begin();
+    while (itm!=m_map.end())
+      {
+      EventCallbackList* el = itm->second;
+      EventCallbackList::iterator itc=el->begin();
+      while (itc!=el->end())
+        {
+        EventCallbackEntry* ec = *itc;
+        if (ec->m_caller == caller)
+          {
+          ec->m_callback = nullptr;
+          }
+        ++itc;
+        }
+      ++itm;
+      }
+    }
+
+  // Schedule deletion:
+  event_queue_t msg = {};
+  msg.type = EVENT_removehandlers;
+  msg.body.removehandlers.caller = strdup(caller.c_str());
+
+  if (xQueueSend(m_taskqueue, &msg, 0) != pdTRUE)
+    {
+    CheckQueueOverflow("DeregisterEvent", msg.body.removehandlers.caller);
+    free(msg.body.removehandlers.caller);
+    }
+  }
+
+void OvmsEvents::HandleQueueRemoveHandlers(event_queue_t* msg)
+  {
+  // EventTask command EVENT_removehandlers
+  std::string caller = msg->body.removehandlers.caller;
+
+  OvmsRecMutexLock lock(&m_map_mutex);
+
   EventMap::iterator itm=m_map.begin();
   while (itm!=m_map.end())
     {
@@ -365,6 +531,8 @@ void OvmsEvents::DeregisterEvent(std::string caller)
       ++itm;
       }
     }
+  
+  free(msg->body.removehandlers.caller);
   }
 
 static void CheckQueueOverflow(const char* from, char* event)
@@ -372,7 +540,7 @@ static void CheckQueueOverflow(const char* from, char* event)
   EventCallbackEntry* cbe = MyEvents.m_current_callback;
   if (cbe != NULL)
     {
-    ESP_LOGE(TAG, "%s: queue overflow (running %s->%s for %u sec), event '%s' dropped",
+    ESP_LOGE(TAG, "%s: queue overflow (running %s->%s for %" PRIu32 " sec), event '%s' dropped",
       from,
       MyEvents.m_current_event.c_str(),
       cbe->m_caller.c_str(),
@@ -387,8 +555,10 @@ static void CheckQueueOverflow(const char* from, char* event)
     {
     // We've dropped a potentially important event, system is instable now.
     // As the event queue is full, a normal reboot is no option, so…
+#ifdef CONFIG_OVMS_COMP_OTA
     // …wait for a running OTA job to finish…
     OvmsMutexLock m_lock(&MyOTA.m_flashing);
+#endif
     // …then abort:
     ESP_LOGE(TAG, "%s: lost important event => aborting", from);
     MyCommandApp.CloseLogfile();
@@ -397,15 +567,30 @@ static void CheckQueueOverflow(const char* from, char* event)
     }
   }
 
-static void SignalScheduledEvent(TimerHandle_t timer)
+void OvmsEvents::SignalScheduledEvent(TimerHandle_t timer)
   {
+  OvmsMutexLock lock(&MyEvents.m_timers_mutex);
+
+  // retrieve timer payload message (event):
   event_queue_t* msg = (event_queue_t*) pvTimerGetTimerID(timer);
+  vTimerSetTimerID(timer, NULL);
+  if (!msg)
+    {
+    // This should no longer happen, but keeping the test doesn't hurt.
+    // See: https://github.com/espressif/esp-idf/issues/8234
+    ESP_LOGW(TAG, "SignalScheduledEvent: duplicate callback invocation detected");
+    return;
+    }
+
+  // … and pass on to event task:
   if (xQueueSend(MyEvents.m_taskqueue, msg, 0) != pdTRUE)
     {
     CheckQueueOverflow("SignalScheduledEvent", msg->body.signal.event);
     MyEvents.FreeQueueSignalEvent(msg);
     }
+
   delete msg;
+  MyEvents.m_timer_active[timer] = false;
   }
 
 bool OvmsEvents::ScheduleEvent(event_queue_t* msg, uint32_t delay_ms)
@@ -417,41 +602,50 @@ bool OvmsEvents::ScheduleEvent(event_queue_t* msg, uint32_t delay_ms)
   int timerticks = pdMS_TO_TICKS(delay_ms); if (timerticks<1) timerticks=1;
 
   if (!msgdup)
+    {
+    ESP_LOGE(TAG, "ScheduleEvent: message duplication failed, event dropped");
     return false;
+    }
+
   // find available timer:
   for (it = m_timers.begin(); it != m_timers.end(); it++)
     {
     timer = *it;
-    if (xTimerIsTimerActive(timer) == pdFALSE)
+    // Note: xTimerIsTimerActive() must not be used here, it has a
+    //  multicore race condition with FreeRTOS V8.2.0 (esp-idf 3.3):
+    //  an expired timer is removed from the active list before its
+    //  callback is executed, so while the callback is running, the
+    //  timer already appears to be free. Workaround is to use our
+    //  own timer status map:
+    if (!m_timer_active[timer])
       break;
     }
   if (it == m_timers.end())
     {
-    // create new timer:
-    timer = xTimerCreate("ScheduleEvent", timerticks, pdFALSE, msgdup, SignalScheduledEvent);
+    // create & register a new timer:
+    ESP_LOGI(TAG, "ScheduleEvent: creating new timer");
+    timer = xTimerCreate("ScheduleEvent", timerticks, pdFALSE, NULL, SignalScheduledEvent);
     if (!timer)
       {
+      ESP_LOGE(TAG, "ScheduleEvent: xTimerCreate failed, event dropped");
       delete msgdup;
       return false;
       }
     m_timers.push_back(timer);
+    m_timer_active[timer] = false;
     }
-  else
+
+  // set payload, update & start the timer:
+  vTimerSetTimerID(timer, msgdup);
+  if (xTimerChangePeriod(timer, timerticks, 0) != pdPASS) // also starts the timer
     {
-    // update timer:
-    if (xTimerChangePeriod(timer, timerticks, 0) != pdPASS)
-      {
-      delete msgdup;
-      return false;
-      }
-    vTimerSetTimerID(timer, msgdup);
-    }
-  // start timer:
-  if (xTimerStart(timer, 0) != pdPASS)
-    {
+    ESP_LOGE(TAG, "ScheduleEvent: xTimerChangePeriod failed, event dropped");
+    vTimerSetTimerID(timer, NULL);
     delete msgdup;
     return false;
     }
+
+  m_timer_active[timer] = true;
   return true;
   }
 
@@ -466,6 +660,66 @@ void OvmsEvents::SignalEvent(std::string event, void* data, event_signal_done_fn
   strcpy(msg.body.signal.event, event.c_str());
   msg.body.signal.data = data;
   msg.body.signal.donefn = callback;
+
+  if (delay_ms == 0)
+    {
+    if (xQueueSend(m_taskqueue, &msg, 0) != pdTRUE)
+      {
+      CheckQueueOverflow("SignalEvent", msg.body.signal.event);
+      FreeQueueSignalEvent(&msg);
+      }
+    }
+  else
+    {
+    if (ScheduleEvent(&msg, delay_ms) != true)
+      {
+      ESP_LOGE(TAG, "SignalEvent: no timer available, event '%s' dropped", msg.body.signal.event);
+      FreeQueueSignalEvent(&msg);
+      }
+    }
+  }
+
+void OvmsEvents::SignalEvent(std::string event, void* data, event_signal_phase_fn callback,
+                             void* phasedata /*=NULL*/, uint32_t delay_ms /*=0*/)
+  {
+  event_queue_t msg;
+  memset(&msg, 0, sizeof(msg));
+
+  msg.type = EVENT_phasedsignal;
+  msg.body.phasedsignal.event = (char*)ExternalRamMalloc(event.size()+1);
+  strcpy(msg.body.phasedsignal.event, event.c_str());
+  msg.body.phasedsignal.data = data;
+  msg.body.phasedsignal.phasefn = callback;
+  msg.body.phasedsignal.phasedata = phasedata;
+
+  if (delay_ms == 0)
+    {
+    if (xQueueSend(m_taskqueue, &msg, 0) != pdTRUE)
+      {
+      CheckQueueOverflow("SignalEvent", msg.body.phasedsignal.event);
+      FreeQueueSignalEvent(&msg);
+      }
+    }
+  else
+    {
+    if (ScheduleEvent(&msg, delay_ms) != true)
+      {
+      ESP_LOGE(TAG, "SignalEvent: no timer available, event '%s' dropped", msg.body.phasedsignal.event);
+      FreeQueueSignalEvent(&msg);
+      }
+    }
+  }
+
+void OvmsEvents::SignalEvent(std::string event, void* data, OvmsSemaphore& semaphore, uint32_t delay_ms /*=0*/)
+  {
+  event_queue_t msg;
+  memset(&msg, 0, sizeof(msg));
+
+  msg.type = EVENT_signal;
+  msg.body.signal.event = (char*)ExternalRamMalloc(event.size()+1);
+  strcpy(msg.body.signal.event, event.c_str());
+  msg.body.signal.data = data;
+  msg.body.signal.donesemaphore = &semaphore;
 
   if (delay_ms == 0)
     {
@@ -523,6 +777,117 @@ void OvmsEvents::SignalEvent(std::string event, void* data, size_t length,
       }
     }
   }
+
+#if ESP_IDF_VERSION_MAJOR >= 4
+/* Handler for all events */
+void OvmsEvents::ReceiveSystemEvent(void* handler_args, esp_event_base_t base, int32_t id, void* event_data)
+  {
+  OvmsEvents* e = (OvmsEvents*)handler_args;
+  // e->SignalEvent("system.event",(void*)event_data, sizeof(system_event_t)); // used for legacy mdns approach only ?
+
+  if (base == WIFI_EVENT)
+    {
+    switch (id)
+      {
+      case WIFI_EVENT_WIFI_READY:      // ESP32 WiFi ready
+        e->SignalEvent("system.wifi.ready", NULL);
+        break;
+      case WIFI_EVENT_SCAN_DONE:       // ESP32 finish scanning AP
+        e->SignalEvent("system.wifi.scan.done", event_data, sizeof(wifi_event_sta_scan_done_t));
+        break;
+      case WIFI_EVENT_STA_START:       // ESP32 station start
+        e->SignalEvent("system.wifi.sta.start", NULL);
+        break;
+      case WIFI_EVENT_STA_STOP:        // ESP32 station stop
+        e->SignalEvent("system.wifi.sta.stop", NULL);
+        break;
+      case WIFI_EVENT_STA_CONNECTED:   // ESP32 station connected to AP
+        e->SignalEvent("system.wifi.sta.connected", event_data, sizeof(wifi_event_sta_connected_t));
+        break;
+      case WIFI_EVENT_STA_DISCONNECTED:  // ESP32 station disconnected from AP
+        e->SignalEvent("system.wifi.sta.disconnected", event_data, sizeof(wifi_event_sta_disconnected_t));
+        break;
+      case WIFI_EVENT_STA_AUTHMODE_CHANGE:  // the auth mode of AP connected by ESP32 station changed
+        e->SignalEvent("system.wifi.sta.authmodechange", event_data, sizeof(wifi_event_sta_authmode_change_t));
+        break;
+      case WIFI_EVENT_STA_WPS_ER_SUCCESS:  // ESP32 station wps succeeds in enrollee mode
+        e->SignalEvent("system.wifi.sta.wpser.success", NULL);
+        break;
+      case WIFI_EVENT_STA_WPS_ER_FAILED:   // ESP32 station wps fails in enrollee mode
+        e->SignalEvent("system.wifi.sta.wpser.failed", event_data, sizeof(wifi_event_sta_wps_fail_reason_t));
+        break;
+      case WIFI_EVENT_STA_WPS_ER_TIMEOUT:  // ESP32 station wps timeout in enrollee mode
+        e->SignalEvent("system.wifi.sta.wpser.timeout", NULL);
+        break;
+      case WIFI_EVENT_STA_WPS_ER_PIN:      // ESP32 station wps pin code in enrollee mode
+        e->SignalEvent("system.wifi.sta.wpser.pin", event_data, sizeof(wifi_event_sta_wps_er_pin_t));
+        break;
+      case WIFI_EVENT_AP_START:            // ESP32 soft-AP start
+        e->SignalEvent("system.wifi.ap.start", NULL);
+        break;
+      case WIFI_EVENT_AP_STOP:             // ESP32 soft-AP stop
+        e->SignalEvent("system.wifi.ap.stop", NULL);
+        break;
+      case WIFI_EVENT_AP_STACONNECTED:     // a station connected to ESP32 soft-AP
+        e->SignalEvent("system.wifi.ap.sta.connected", event_data, sizeof(wifi_event_ap_staconnected_t));
+        break;
+      case WIFI_EVENT_AP_STADISCONNECTED:  // a station disconnected from ESP32 soft-AP
+        e->SignalEvent("system.wifi.ap.sta.disconnected", event_data, sizeof(wifi_event_ap_stadisconnected_t));
+        break;
+      case WIFI_EVENT_AP_PROBEREQRECVED:   // Receive probe request packet in soft-AP interface
+        e->SignalEvent("system.wifi.ap.proberx", event_data, sizeof(wifi_event_ap_probe_req_rx_t));
+        break;
+      default:
+       break;
+      }
+    }
+  else if (base == IP_EVENT)
+    {
+    switch (id)
+      {
+      case IP_EVENT_STA_GOT_IP:           // ESP32 station got IP from connected AP
+        e->SignalEvent("network.interface.up", NULL);
+        e->SignalEvent("system.wifi.sta.gotip", event_data, sizeof(ip_event_got_ip_t));
+        break;
+      case IP_EVENT_STA_LOST_IP:         // ESP32 station lost IP and the IP is reset to 0
+        e->SignalEvent("system.wifi.sta.lostip", NULL);
+        break;
+      case IP_EVENT_AP_STAIPASSIGNED:    // ESP32 soft-AP assigned an IP to a connected station
+        e->SignalEvent("system.wifi.ap.sta.ipassigned", NULL);
+        break;
+      case IP_EVENT_GOT_IP6:      // ESP32 station or ap interface v6IP addr is preferred
+        e->SignalEvent("system.wifi.ap.sta.gotip6", event_data, sizeof(ip_event_got_ip6_t));
+        break;
+      case IP_EVENT_ETH_GOT_IP:          // ESP32 ethernet got IP from connected AP
+        e->SignalEvent("system.eth.gotip",  event_data, sizeof(ip_event_got_ip_t));
+        break;
+      default:
+       break;
+      }
+    }
+  else if (base == ETH_EVENT)
+    {
+    switch (id)
+      {
+      case ETHERNET_EVENT_START:           // ESP32 ethernet start
+        e->SignalEvent("system.eth.start", NULL);
+        break;
+      case ETHERNET_EVENT_STOP:            // ESP32 ethernet stop
+        e->SignalEvent("system.eth.stop", NULL);
+        break;
+      case ETHERNET_EVENT_CONNECTED:       // ESP32 ethernet phy link up
+        e->SignalEvent("system.eth.connected", NULL);
+        break;
+      case ETHERNET_EVENT_DISCONNECTED:    // ESP32 ethernet phy link down
+        e->SignalEvent("system.eth.disconnected", NULL);
+        break;
+      default:
+       break;
+      }
+    }
+  }
+
+#else
 
 esp_err_t OvmsEvents::ReceiveSystemEvent(void *ctx, system_event_t *event)
   {
@@ -616,6 +981,8 @@ void OvmsEvents::SignalSystemEvent(system_event_t *event)
      break;
     }
   }
+
+#endif
 
 EventCallbackEntry::EventCallbackEntry(std::string caller, EventCallback callback)
   {

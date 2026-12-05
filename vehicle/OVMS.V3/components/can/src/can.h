@@ -60,6 +60,7 @@
 ////////////////////////////////////////////////////////////////////////
 
 #define CAN_MAXBUSES 5            // Limit of number of CAN buses supported
+#define CAN_RXSTALL_THRESHOLD 20  // Seconds of frozen RX counter before probing for a wedged RX path
 
 class canbus; // Forward definition
 
@@ -152,8 +153,13 @@ typedef struct
   uint32_t error_flags;             // driver specific bitset
   uint16_t errors_rx;               // RX error counter
   uint16_t errors_tx;               // TX error counter
+  uint16_t invalid_rx;              // RX invalid frame counter
   uint16_t watchdog_resets;         // Watchdog reset counter
   uint16_t error_resets;            // Error resolving reset counter
+  uint32_t error_time;              // monotonictime of last error state detection
+  uint16_t isr_queue_overrun;       // ISR->task service ping dropped (queue full); not a lost
+                                     // frame -- raw data stays latched in the HW RX buffer, the
+                                     // RX-stall watchdog is the backstop that re-arms the line
   } CAN_status_t;
 
 // CAN error states
@@ -192,7 +198,7 @@ typedef struct
   union
     {
     CAN_frame_t frame;  // CAN_frame
-    canbus* bus;        
+    canbus* bus;
     } body;
   } CAN_queue_msg_t;
 
@@ -218,14 +224,18 @@ class canfilter
 
   public:
     void ClearFilters();
-    void AddFilter(uint8_t bus=0, uint32_t id_from=0, uint32_t id_to=UINT32_MAX);
-    void AddFilter(const char* filterstring);
+    bool AddFilter(uint8_t bus=0, uint32_t id_from=0, uint32_t id_to=UINT32_MAX);
+    bool AddFilter(const char* filterstring);
     bool RemoveFilter(uint8_t bus=0, uint32_t id_from=0, uint32_t id_to=UINT32_MAX);
 
   public:
     bool IsFiltered(const CAN_frame_t* p_frame);
     bool IsFiltered(canbus* bus);
     std::string Info();
+    bool HasFilters()
+      {
+      return !m_filters.empty();
+      }
 
   protected:
     CAN_filter_list_t m_filters;
@@ -250,6 +260,7 @@ typedef enum
   CAN_LogInfo_Comment,        // general comment
   CAN_LogInfo_Config,         // logger setup info (type, file, filters, vehicle)
   CAN_LogInfo_Event,          // system event (i.e. vehicle started)
+  CAN_LogInfo_Metric,         // system or plugin metric (i.e. v.p.altitude)
   } CAN_log_type_t;
 
 // Log message:
@@ -292,6 +303,7 @@ class canbus : public pcp, public InternalRamAllocated
     virtual esp_err_t Start(CAN_mode_t mode, CAN_speed_t speed);
     virtual esp_err_t Start(CAN_mode_t mode, CAN_speed_t speed, dbcfile *dbcfile);
     virtual esp_err_t Stop();
+    virtual esp_err_t Reset();
     virtual void ClearStatus();
     virtual esp_err_t ViewRegisters();
     virtual esp_err_t WriteReg( uint8_t reg, uint8_t value );
@@ -306,12 +318,19 @@ class canbus : public pcp, public InternalRamAllocated
     virtual esp_err_t Write(const CAN_frame_t* p_frame, TickType_t maxqueuewait=0);
     virtual esp_err_t WriteExtended(uint32_t id, uint8_t length, uint8_t *data, TickType_t maxqueuewait=0);
     virtual esp_err_t WriteStandard(uint16_t id, uint8_t length, uint8_t *data, TickType_t maxqueuewait=0);
-    virtual bool AsynchronousInterruptHandler(CAN_frame_t* frame, bool* frameReceived);
+    virtual bool AsynchronousInterruptHandler(CAN_frame_t* frame, uint32_t* framesReceived);
     virtual void TxCallback(CAN_frame_t* frame, bool success);
+
+    // Driver-specific hardware confirmation of a wedged RX path: called by the
+    // stall watchdog (BusTicker10) only after our RX counter has been frozen
+    // for the check interval. Must be a live register readback (SPI etc.), not
+    // a state cache, and must return false whenever the bus is idle/asleep with
+    // no pending unserviced RX data. Default: no hardware confirmation available.
+    virtual bool CheckRxStalled() { return false; }
 
   protected:
     virtual esp_err_t QueueWrite(const CAN_frame_t* p_frame, TickType_t maxqueuewait=0);
-    void BusTicker10(std::string event, void* data);
+    virtual void BusTicker10(std::string event, void* data);
 
   public:
     void LogFrame(CAN_log_type_t type, const CAN_frame_t* p_frame);
@@ -320,6 +339,7 @@ class canbus : public pcp, public InternalRamAllocated
     bool StatusChanged();
     CAN_errorstate_t GetErrorState();
     const char* GetErrorStateName();
+    virtual bool GetErrorFlagsDesc(std::string &buffer, uint32_t error_flags);
 
   public:
     CAN_speed_t m_speed;
@@ -328,12 +348,17 @@ class canbus : public pcp, public InternalRamAllocated
     CAN_frame_t m_tx_frame;       // saved copy of last TX frame to be used in txcallback
     uint32_t m_status_chksum;
     uint32_t m_watchdog_timer;
+    uint32_t m_state;             // state bitset
+    uint32_t m_rxstall_checkpoint; // last m_status.packets_rx value observed by the stall watchdog
+    uint32_t m_rxstall_since;      // monotonictime the checkpoint last changed
     QueueHandle_t m_txqueue;
     int m_busnumber;
 
   protected:
     dbcfile *m_dbcfile;
   };
+
+#define CAN_M_STATE_TX_BUF_OCCUPIED   BIT(0) // transmit buffer is in use
 
 ////////////////////////////////////////////////////////////////////////
 // can - the CAN system controller
@@ -379,11 +404,12 @@ class can : public InternalRamAllocated
 
   public:
     void RegisterCallback(const char* caller, CanFrameCallback callback, bool txfeedback=false);
+    void RegisterCallbackFront(const char* caller, CanFrameCallback callback, bool txfeedback=false);
     void DeregisterCallback(const char* caller);
     int ExecuteCallbacks(const CAN_frame_t* frame, bool tx, bool success);
 
   public:
-    uint32_t AddLogger(canlog* logger, int filterc=0, const char* const* filterv=NULL);
+    uint32_t AddLogger(canlog* logger, int filterc=0, const char* const* filterv=NULL, OvmsWriter* writer=NULL);
     bool HasLogger();
     canlog* GetLogger(uint32_t id);
     bool RemoveLogger(uint32_t id);
@@ -407,7 +433,7 @@ class can : public InternalRamAllocated
   public:
     typedef std::map<uint32_t, canlog*> canlog_map_t;
     canlog_map_t m_loggermap;
-    OvmsMutex m_loggermap_mutex;
+    OvmsRecMutex m_loggermap_mutex;
     uint32_t m_logger_id;
 
   public:

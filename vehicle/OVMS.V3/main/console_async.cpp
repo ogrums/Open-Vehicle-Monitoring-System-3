@@ -47,7 +47,8 @@ ConsoleAsync* ConsoleAsync::Instance()
   return m_instance;
   }
 
-ConsoleAsync::ConsoleAsync() : TaskBase("OVMS Console", CONFIG_OVMS_SYS_COMMAND_STACK_SIZE)
+ConsoleAsync::ConsoleAsync()
+  : TaskBase("OVMS Console", CONFIG_OVMS_SYS_COMMAND_STACK_SIZE, CONFIG_OVMS_SYS_COMMAND_PRIORITY)
   {
   m_monitoring = true;
 #ifdef CONFIG_OVMS_DEV_SECUREASYNC
@@ -61,7 +62,11 @@ ConsoleAsync::ConsoleAsync() : TaskBase("OVMS Console", CONFIG_OVMS_SYS_COMMAND_
     .stop_bits = UART_STOP_BITS_1,
     .flow_ctrl = UART_HW_FLOWCTRL_DISABLE,
     .rx_flow_ctrl_thresh = 122,
+#if ESP_IDF_VERSION_MAJOR < 5
     .use_ref_tick = 0,
+#else
+    .source_clk = UART_SCLK_DEFAULT,
+#endif
     };
   // Set UART parameters
   uart_param_config(EX_UART_NUM, &uart_config);
@@ -75,6 +80,8 @@ ConsoleAsync::ConsoleAsync() : TaskBase("OVMS Console", CONFIG_OVMS_SYS_COMMAND_
 
 ConsoleAsync::~ConsoleAsync()
   {
+  // Never called: the USB console does not exit, so we don't need to
+  //    Kill() the service and uninstall the UART driver here.
   }
 
 void ConsoleAsync::Service()
@@ -106,38 +113,11 @@ ssize_t ConsoleAsync::write(const void *buf, size_t nbyte)
   return n;
   }
 
-int ConsoleAsync::Log(const char* fmt, ...)
-  {
-  va_list args;
-  va_start(args, fmt);
-  size_t ret = ConsoleLogger(fmt, args);
-  va_end(args);
-  return ret;
-  }
-
 int ConsoleAsync::ConsoleLogger(const char* fmt, va_list args)
   {
   if (!m_instance)
     return ::vprintf(fmt, args);
   return MyCommandApp.Log(fmt, args);
-  }
-
-void ConsoleAsync::Log(char* message)
-  {
-  if (!m_ready)
-    {
-    free(message);
-    return;
-    }
-  Event event;
-  event.type = ALERT;
-  event.buffer = message;
-  BaseType_t ret = xQueueSendToBack(m_queue, (void * )&event, 0);
-  if (ret != pdPASS)
-    {
-    free(message);
-    ++m_lost;
-    }
   }
 
 void ConsoleAsync::HandleDeviceEvent(void* pEvent)
@@ -188,6 +168,12 @@ void ConsoleAsync::HandleDeviceEvent(void* pEvent)
       // If buffer full happened, you should consider encreasing your buffer size
       // We can read data out out the buffer, or directly flush the rx buffer.
       uart_flush(EX_UART_NUM);
+      break;
+    case UART_FRAME_ERR:
+      ESP_LOGE(TAG, "uart event type: Frame Err");
+      break;
+    case UART_PARITY_ERR:
+      ESP_LOGE(TAG, "uart event type: Parity Err");
       break;
     default:
       ESP_LOGE(TAG, "uart event type: %d", event.type);

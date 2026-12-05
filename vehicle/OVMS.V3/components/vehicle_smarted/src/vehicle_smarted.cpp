@@ -100,6 +100,12 @@ OvmsVehicleSmartED::OvmsVehicleSmartED() : smarted_obd_rxwait(1,1) {
   // 12v charging
   m_charging_timer    = 0;
 
+  m_last_pid = 0;
+  m_reboot_ticker = 0;
+
+  m_enable_write = false;
+
+
   // init commands:
   cmd_xse = MyCommandApp.RegisterCommand("xse","SmartED 451 Gen.3");
   cmd_xse->RegisterCommand("recu","Set recu..", xse_recu, "<up/down>",1,1);
@@ -108,17 +114,18 @@ OvmsVehicleSmartED::OvmsVehicleSmartED() : smarted_obd_rxwait(1,1) {
   cmd_xse->RegisterCommand("trip", "Show vehicle trip", xse_trip);
   cmd_xse->RegisterCommand("bmsdiag", "Show BMS diagnostic", xse_bmsdiag);
   cmd_xse->RegisterCommand("rptdata", "Show BMS RPTdata", xse_RPTdata);
-  cmd_xse->RegisterCommand("obd2", "Send OBD2 request", shell_obd_request, "<txid> <rxid> <request>", 3, 3);
-  cmd_xse->RegisterCommand("getvolts", "Send OBD2 request to get Cell Volts", shell_obd_request_volts);
 
   MyConfig.RegisterParam("xse", "Smart ED", true, true);
-  ConfigChanged(NULL);
 
-  RegisterCanBus(1, CAN_MODE_ACTIVE, CAN_SPEED_500KBPS);
-  RegisterCanBus(2, CAN_MODE_ACTIVE, CAN_SPEED_500KBPS);
+ // Start CAN bus in Listen-only mode - will be set according to m_enable_write in ConfigChanged()
+
+  RegisterCanBus(1, CAN_MODE_LISTEN, CAN_SPEED_500KBPS);
+  RegisterCanBus(2, CAN_MODE_LISTEN, CAN_SPEED_500KBPS);
 
   // init OBD2 poller:
   ObdInitPoll();
+
+  ConfigChanged(NULL);
 
 #ifdef CONFIG_OVMS_COMP_WEBSERVER
   WebInit();
@@ -151,7 +158,15 @@ void OvmsVehicleSmartED::ConfigChanged(OvmsConfigParam* param) {
   m_egpio_timout    = MyConfig.GetParamValueInt("xse", "egpio_timout", 5);
   m_soc_rsoc        = MyConfig.GetParamValueBool("xse", "soc_rsoc", false);
 
+  bool stateWrite = m_enable_write;
   m_enable_write    = MyConfig.GetParamValueBool("xse", "canwrite", false);
+  // set CAN bus transceiver to active or listen-only depending on user selection
+  if ( stateWrite != m_enable_write )
+  {
+      CAN_mode_t mode = m_enable_write ? CAN_MODE_ACTIVE : CAN_MODE_LISTEN;
+      RegisterCanBus(1, mode, CAN_SPEED_500KBPS);
+      RegisterCanBus(2, mode, CAN_SPEED_500KBPS);
+  }
   m_lock_state      = MyConfig.GetParamValueBool("xse", "lockstate", false);
   m_reset_trip      = MyConfig.GetParamValueBool("xse", "reset.trip.charge", false);
   m_notify_trip     = MyConfig.GetParamValueBool("xse", "notify.trip", true);
@@ -161,11 +176,27 @@ void OvmsVehicleSmartED::ConfigChanged(OvmsConfigParam* param) {
 
   m_reboot_time     = MyConfig.GetParamValueInt("xse", "reboot", 0);
   m_reboot          = MyConfig.GetParamValueBool("xse", "doreboot", false);
-
-  m_auto_set_recu   = MyConfig.GetParamValueBool("xse", "autosetrecu", false);
+  m_auto_set_recu   = MyConfig.GetParamValueInt("xse", "autosetrecu", 0);
 
   StandardMetrics.ms_v_charge_limit_soc->SetValue((float) MyConfig.GetParamValueInt("xse", "suffsoc", 0), Percentage );
   StandardMetrics.ms_v_charge_limit_range->SetValue((float) MyConfig.GetParamValueInt("xse", "suffrange", 0), Kilometers );
+
+  int cell_interval_drv = MyConfig.GetParamValueInt("xse", "cell_interval_drv", 60);
+  int cell_interval_chg = MyConfig.GetParamValueInt("xse", "cell_interval_chg", 60);
+  int cell_interval_awk = MyConfig.GetParamValueInt("xse", "cell_interval_awk", 60);
+
+  bool do_modify_poll = (
+    (cell_interval_drv != m_cfg_cell_interval_drv) ||
+    (cell_interval_chg != m_cfg_cell_interval_chg) ||
+    (cell_interval_awk != m_cfg_cell_interval_awk));
+
+  m_cfg_cell_interval_drv = cell_interval_drv;
+  m_cfg_cell_interval_chg = cell_interval_chg;
+  m_cfg_cell_interval_awk = cell_interval_awk;
+
+  if (do_modify_poll) {
+    ObdModifyPoll();
+  }
 
   if (!m_enable_write) PollSetState(0);
 
@@ -491,7 +522,7 @@ void OvmsVehicleSmartED::IncomingFrameCan1(CAN_frame_t* p_frame) {
       float HVA = StandardMetrics.ms_v_bat_current->AsFloat();
       HV = ((float) d[6] * 256 + (float) d[7]);
       HV = HV / 10.0;
-      float HVP = (HV * HVA) / 1000.0;
+      float HVP = ((HV * HVA) / 1000.0) * -1.0f;
       StandardMetrics.ms_v_bat_voltage->SetValue(HV, Volts);
       StandardMetrics.ms_v_bat_power->SetValue(HVP);
       break;
@@ -823,11 +854,8 @@ void OvmsVehicleSmartED::ShutDown() {
 #ifdef CONFIG_OVMS_COMP_WIFI
     MyPeripherals->m_esp32wifi->SetPowerMode(Off);
 #endif
-#ifdef CONFIG_OVMS_COMP_MODEM
-    MyPeripherals->m_modem->SetPowerMode(Off);
-#endif
-#ifdef CONFIG_OVMS_COMP_EXTERNAL_SWCAN
-    MyPeripherals->m_mcp2515_swcan->SetPowerMode(Off);
+#ifdef CONFIG_OVMS_COMP_CELLULAR
+    MyPeripherals->m_cellular_modem->SetPowerMode(Off);
 #endif
 #ifdef CONFIG_OVMS_COMP_ESP32CAN
     MyPeripherals->m_esp32can->SetPowerMode(Off);

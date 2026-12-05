@@ -37,7 +37,9 @@ static const char *TAG = "v-vectrixvx1";
 #include "vehicle_vectrixvx1.h"
 #include "ovms_metrics.h"
 #include "metrics_standard.h"
+#ifdef CONFIG_OVMS_COMP_WEBSERVER
 #include "ovms_webserver.h"
+#endif
 
 class OvmsVehicleVectrixVX1Init
   {
@@ -70,14 +72,23 @@ OvmsVehicleVectrixVX1::OvmsVehicleVectrixVX1()
 
   memset(m_vin,0,sizeof(m_vin));
   memset(m_type,0,sizeof(m_type));
-  m_charge_w = 0;
 
   //StandardMetrics.ms_v_bat_12v_voltage->SetValue(12.6);
   //StandardMetrics.ms_v_bat_12v_voltage_alert->SetValue(false);
   //StandardMetrics.ms_v_charge_type->SetValue(undefined);
 
+  // extra metrics (before the CAN buses: the RX handler uses them)
+  InitChargeMetrics();
+  InitBikeMetrics();
+  InitControllerMetrics();
+  InitHealthMetrics();
+
   RegisterCanBus(1,CAN_MODE_ACTIVE,CAN_SPEED_250KBPS);
   RegisterCanBus(2,CAN_MODE_ACTIVE,CAN_SPEED_250KBPS);
+
+  MyConfig.RegisterParam("xvv", "Vectrix VX1", true, true);
+  m_cfg_jkbms = MyConfig.GetParamValueBool("xvv", "jkbms", false);
+  m_cfg_cap_nom_ah = MyConfig.GetParamValueFloat("xvv", "cap_nom_ah", 0);
 
  /** Test change to integration vv_battmon
   BmsSetCellArrangementVoltage(40, 10);

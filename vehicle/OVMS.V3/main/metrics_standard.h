@@ -50,12 +50,16 @@
 
 #define MS_N_TYPE                   "m.net.type"
 #define MS_N_SQ                     "m.net.sq"
+#define MS_N_CONNECTED              "m.net.connected"
+#define MS_N_IP                     "m.net.ip"
+#define MS_N_GOOD_SQ                "m.net.good.sq"
 #define MS_N_PROVIDER               "m.net.provider"
 #define MS_N_MDM_ICCID              "m.net.mdm.iccid"
 #define MS_N_MDM_MODEL              "m.net.mdm.model"
 #define MS_N_MDM_NETREG             "m.net.mdm.netreg"
 #define MS_N_MDM_NETWORK            "m.net.mdm.network"
 #define MS_N_MDM_SQ                 "m.net.mdm.sq"
+#define MS_N_MDM_MODE               "m.net.mdm.mode"
 #define MS_N_WIFI_NETWORK           "m.net.wifi.network"
 #define MS_N_WIFI_SQ                "m.net.wifi.sq"
 
@@ -64,6 +68,7 @@
 #define MS_M_EGPIO_MONITOR          "m.egpio.monitor"
 #define MS_M_EGPIO_OUTPUT           "m.egpio.output"
 #endif //CONFIG_OVMS_COMP_MAX7317
+#define MS_M_OBD2ECU_ON             "m.obdc2ecu.on"
 
 #define MS_S_V2_CONNECTED           "s.v2.connected"
 #define MS_S_V2_PEERS               "s.v2.peers"
@@ -77,6 +82,7 @@
 #define MS_V_BAT_SOC                "v.b.soc"
 #define MS_V_BAT_SOH                "v.b.soh"
 #define MS_V_BAT_CAC                "v.b.cac"
+#define MS_V_BAT_CAPACITY           "v.b.capacity"
 #define MS_V_BAT_HEALTH             "v.b.health"
 #define MS_V_BAT_VOLTAGE            "v.b.voltage"
 #define MS_V_BAT_CURRENT            "v.b.current"
@@ -93,6 +99,7 @@
 #define MS_V_BAT_RANGE_FULL         "v.b.range.full"
 #define MS_V_BAT_RANGE_IDEAL        "v.b.range.ideal"
 #define MS_V_BAT_RANGE_EST          "v.b.range.est"
+#define MS_V_BAT_RANGE_SPEED        "v.b.range.speed"
 #define MS_V_BAT_12V_VOLTAGE        "v.b.12v.voltage"
 #define MS_V_BAT_12V_CURRENT        "v.b.12v.current"
 #define MS_V_BAT_12V_VOLTAGE_REF    "v.b.12v.voltage.ref"
@@ -148,6 +155,7 @@
 #define MS_V_CHARGE_DURATION_RANGE  "v.c.duration.range"
 #define MS_V_CHARGE_DURATION_SOC    "v.c.duration.soc"
 #define MS_V_CHARGE_TEMP            "v.c.temp"
+#define MS_V_CHARGE_TIMESTAMP       "v.c.timestamp"
 
 #define MS_V_CHARGE_12V_CURRENT     "v.c.12v.current"
 #define MS_V_CHARGE_12V_POWER       "v.c.12v.power"
@@ -177,6 +185,7 @@
 #define MS_V_GEN_DURATION_RANGE     "v.g.duration.range"
 #define MS_V_GEN_DURATION_SOC       "v.g.duration.soc"
 #define MS_V_GEN_TEMP               "v.g.temp"
+#define MS_V_GEN_TIMESTAMP          "v.g.timestamp"
 
 #define MS_V_INV_TEMP               "v.i.temp"
 #define MS_V_INV_POWER              "v.i.power"
@@ -228,6 +237,8 @@
 #define MS_V_POS_GPSMODE            "v.p.gpsmode"
 #define MS_V_POS_GPSHDOP            "v.p.gpshdop"
 #define MS_V_POS_SATCOUNT           "v.p.satcount"
+#define MS_V_POS_GPSSQ              "v.p.gpssq"
+#define MS_V_POS_GPSTIME            "v.p.gpstime"
 #define MS_V_POS_LATITUDE           "v.p.latitude"
 #define MS_V_POS_LONGITUDE          "v.p.longitude"
 #define MS_V_POS_LOCATION           "v.p.location"
@@ -238,6 +249,9 @@
 #define MS_V_POS_GPSSPEED           "v.p.gpsspeed"
 #define MS_V_POS_ODOMETER           "v.p.odometer"
 #define MS_V_POS_TRIP               "v.p.trip"
+#define MS_V_POS_VALET_LATITUDE     "v.p.valet.latitude"
+#define MS_V_POS_VALET_LONGITUDE    "v.p.valet.longitude"
+#define MS_V_POS_VALET_DISTANCE     "v.p.valet.distance"
 
 #define MS_V_TPMS_FL_T              "v.tp.fl.t"
 #define MS_V_TPMS_FR_T              "v.tp.fr.t"
@@ -276,7 +290,7 @@ class MetricsStandard
     OvmsMetricInt*    ms_m_tasks;
     OvmsMetricInt*    ms_m_freeram;
     OvmsMetricInt*    ms_m_monotonic;
-    OvmsMetricInt*    ms_m_timeutc;
+    OvmsMetricInt64*  ms_m_timeutc;
 
     OvmsMetricString* ms_m_net_type;                      // none, wifi, modem
     OvmsMetricInt*    ms_m_net_sq;                        // Network signal quality [dbm]
@@ -286,14 +300,19 @@ class MetricsStandard
     OvmsMetricString* ms_m_net_mdm_netreg;                // Modem network registration state
     OvmsMetricString* ms_m_net_mdm_network;               // Modem network operator
     OvmsMetricFloat*  ms_m_net_mdm_sq;                    // Modem network signal quality [dbm]
-    OvmsMetricString* ms_m_net_mdm_iccid;
-    OvmsMetricString* ms_m_net_mdm_model;
+    OvmsMetricString* ms_m_net_mdm_iccid;                 // ICCID of SIM card in modem
+    OvmsMetricString* ms_m_net_mdm_model;                 // Model of modem discovered
+    OvmsMetricString* ms_m_net_mdm_mode;                  // Cellular connection mode and status
+    OvmsMetricBool*  ms_m_net_connected;                  // True = connected_any is true
+    OvmsMetricBool*  ms_m_net_ip;                         // True = device has ip available
+    OvmsMetricBool*  ms_m_net_good_sq;                    // True = sq is above the configured threshold for sq usability
 
 #ifdef CONFIG_OVMS_COMP_MAX7317
     OvmsMetricBitset<10,0>* ms_m_egpio_input;             // EGPIO (MAX7317) input port state (ports 0…9)
     OvmsMetricBitset<10,0>* ms_m_egpio_output;            // EGPIO (MAX7317) output port state
     OvmsMetricBitset<10,0>* ms_m_egpio_monitor;           // EGPIO (MAX7317) input monitoring state
 #endif //CONFIG_OVMS_COMP_MAX7317
+    OvmsMetricBool* ms_m_obd2ecu_on;                      // OBD2ECU process is on.
 
     OvmsMetricBool*   ms_s_v2_connected;                  // True = V2 server connected [1]
     OvmsMetricInt*    ms_s_v2_peers;                      // V2 clients connected [1]
@@ -310,6 +329,7 @@ class MetricsStandard
     OvmsMetricFloat*  ms_v_bat_soc;                       // State of charge [%]
     OvmsMetricFloat*  ms_v_bat_soh;                       // State of health [%]
     OvmsMetricFloat*  ms_v_bat_cac;                       // Calculated capacity [Ah]
+    OvmsMetricFloat*  ms_v_bat_capacity;                  // Main battery usable capacity [kWh]
     OvmsMetricString* ms_v_bat_health;                    // General textual description of battery health
     OvmsMetricFloat*  ms_v_bat_voltage;                   // Main battery momentary voltage [V]
     OvmsMetricFloat*  ms_v_bat_current;                   // Main battery momentary current [A] (output=positive)
@@ -326,6 +346,7 @@ class MetricsStandard
     OvmsMetricFloat*  ms_v_bat_range_full;                // Ideal range at 100% SOC & current conditions [km]
     OvmsMetricFloat*  ms_v_bat_range_ideal;               // Ideal range [km]
     OvmsMetricFloat*  ms_v_bat_range_est;                 // Estimated range [km]
+    OvmsMetricFloat*  ms_v_bat_range_speed;               // Momentary ideal range gain/loss speed [kph] (gain=positive)
     OvmsMetricFloat*  ms_v_bat_temp;                      // Battery temperature [°C]
 
     OvmsMetricFloat*  ms_v_bat_12v_voltage;               // Auxiliary 12V battery momentary voltage [V]
@@ -390,6 +411,7 @@ class MetricsStandard
     OvmsMetricInt*    ms_v_charge_duration_range;         // … for sufficient range [min]
     OvmsMetricInt*    ms_v_charge_duration_soc;           // … for sufficient SOC [min]
     OvmsMetricFloat*  ms_v_charge_temp;                   // Charger temperature [°C]
+    OvmsMetricInt64*  ms_v_charge_timestamp;              // Date & time of last charge end [DateLocal]
 
     OvmsMetricFloat*  ms_v_charge_12v_current;            // Output current of DC/DC-converter [A]
     OvmsMetricFloat*  ms_v_charge_12v_power;              // Output power of DC/DC-converter [W]
@@ -407,7 +429,7 @@ class MetricsStandard
     OvmsMetricInt*     ms_v_gen_time;                     // Duration of generator running [sec]
     OvmsMetricFloat*   ms_v_gen_kwh;                      // Energy sum generated in the running session [kWh]
     OvmsMetricFloat*   ms_v_gen_kwh_grid;                 // Energy sent to grid during running session [kWh]
-    OvmsMetricFloat*   ms_v_gen_kwh_grid_total;           // Energy sent to grid total (life time) [kWh] 
+    OvmsMetricFloat*   ms_v_gen_kwh_grid_total;           // Energy sent to grid total (life time) [kWh]
     OvmsMetricString*  ms_v_gen_mode;                     // TBD
     OvmsMetricBool*    ms_v_gen_timermode;                // True if generator timer enabled
     OvmsMetricInt*     ms_v_gen_timerstart;               // Time generator is due to start
@@ -421,7 +443,8 @@ class MetricsStandard
     OvmsMetricInt*     ms_v_gen_duration_empty;           // Estimated time remaining for full discharge [min]
     OvmsMetricInt*     ms_v_gen_duration_range;           // … for range limit [min]
     OvmsMetricInt*     ms_v_gen_duration_soc;             // … for SOC limit [min]
-    OvmsMetricFloat*   ms_v_gen_temp;                     // Generator temperature [°C] 
+    OvmsMetricFloat*   ms_v_gen_temp;                     // Generator temperature [°C]
+    OvmsMetricInt64*   ms_v_gen_timestamp;                // Date & time of last generation end [DateLocal]
 
     //
     // Motor inverter/controller metrics
@@ -478,7 +501,7 @@ class MetricsStandard
     OvmsMetricString* ms_v_env_cabinintake;               // Cabin intake type (fresh, recirc, etc)
     OvmsMetricString* ms_v_env_cabinvent;                 // Cabin vent type (comma-separated list of feet, face, screen, etc)
     OvmsMetricInt*    ms_v_env_service_range;             // Distance to next scheduled maintenance/service [km]
-    OvmsMetricInt*    ms_v_env_service_time;              // Time to next scheduled maintenance/service [Seconds]
+    OvmsMetricInt64*  ms_v_env_service_time;              // Time of scheduled maintenance/service [DateLocal]
 
     //
     // Position / location metrics
@@ -487,6 +510,8 @@ class MetricsStandard
     OvmsMetricString* ms_v_pos_gpsmode;                   // <GPS><GLONASS>; N/A/D/E (None/Autonomous/Differential/Estimated)
     OvmsMetricFloat*  ms_v_pos_gpshdop;                   // Horizontal dilution of precision (smaller=better)
     OvmsMetricInt*    ms_v_pos_satcount;
+    OvmsMetricInt*    ms_v_pos_gpssq;                     // GPS signal quality [%] (<30 unusable, >50 good, >80 excellent)
+    OvmsMetricInt64*  ms_v_pos_gpstime;                   // Time (UTC) of GPS coordinates [Seconds]
     OvmsMetricFloat*  ms_v_pos_latitude;
     OvmsMetricFloat*  ms_v_pos_longitude;
     OvmsMetricString* ms_v_pos_location;                  // Name of current location if defined
@@ -497,6 +522,9 @@ class MetricsStandard
     OvmsMetricFloat*  ms_v_pos_gpsspeed;                  // GPS speed over ground [kph]
     OvmsMetricFloat*  ms_v_pos_odometer;
     OvmsMetricFloat*  ms_v_pos_trip;
+    OvmsMetricFloat*  ms_v_pos_valet_latitude;
+    OvmsMetricFloat*  ms_v_pos_valet_longitude;
+    OvmsMetricFloat*  ms_v_pos_valet_distance;
 
     //
     // TPMS: tyre monitoring metrics

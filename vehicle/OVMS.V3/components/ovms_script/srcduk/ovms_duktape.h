@@ -33,6 +33,7 @@
 
 #include "ovms_command.h"
 #include "ovms_utils.h"
+#include "string_writer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/queue.h"
@@ -55,6 +56,7 @@ class DukContext
     void Push(int val)                    { duk_push_number(m_ctx, val); }
     void Push(short val)                  { duk_push_number(m_ctx, val); }
     void Push(long val)                   { duk_push_number(m_ctx, val); }
+    void Push(unsigned int val)           { duk_push_uint(m_ctx, val); }
     void Push(unsigned short val)         { duk_push_uint(m_ctx, val); }
     void Push(unsigned long val)          { duk_push_uint(m_ctx, val); }
     void Push(float val)                  { duk_push_number(m_ctx, float2double(val)); }
@@ -62,6 +64,18 @@ class DukContext
     void Push(const char* val)            { duk_push_string(m_ctx, val); }
     void Push(const std::string &val)     { duk_push_lstring(m_ctx, val.data(), val.size()); }
     void Push(const extram::string &val)  { duk_push_lstring(m_ctx, val.data(), val.size()); }
+
+    // Push string as Uint8Array:
+    void PushBinary(const std::string &val)
+      {
+      void* p = duk_push_fixed_buffer(m_ctx, val.size());
+      if (p) memcpy(p, val.data(), val.size());
+      }
+    void PushBinary(const extram::string &val)
+      {
+      void* p = duk_push_fixed_buffer(m_ctx, val.size());
+      if (p) memcpy(p, val.data(), val.size());
+      }
 
     duk_idx_t PushArray()                 { return duk_push_array(m_ctx); }
     duk_idx_t PushObject()                { return duk_push_object(m_ctx); }
@@ -88,6 +102,9 @@ typedef enum
   DUKTAPE_evalfloatresult,      // Execute script text (float result)
   DUKTAPE_evalintresult,        // Execute script text (int result)
   DUKTAPE_callback,             // DuktapeObject callback
+  DUKTAPE_command,              // Duktape command
+  DUKTAPE_shutdown,             // Shutdown Duktape
+  DUKTAPE_deleteobject          // Delete/uncouple/deregister object in duktape context.
   } duktape_msg_t;
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -109,6 +126,10 @@ typedef struct
 
 typedef std::map<const char*, duktape_registermodule_t*, CmpStrOp> DuktapeModuleMap;
 
+class DuktapeObjectRegistration;
+
+typedef std::map<const char *, DuktapeObjectRegistration*, CmpStrOp> DuktapeObjectMap;
+
 class DuktapeObjectRegistration
   {
   public:
@@ -119,17 +140,31 @@ class DuktapeObjectRegistration
     const char* GetName();
     void RegisterDuktapeFunction(duk_c_function func, duk_idx_t nargs, const char* name);
 
+    void RegisterDuktapeObject(DuktapeObjectRegistration* obj, const char *name);
+
   public:
     void RegisterWithDuktape(duk_context* ctx);
 
   protected:
+    void PushThisAsObject(duk_context* ctx);
     const char* m_name;
     DuktapeFunctionMap m_fnmap;
+    DuktapeObjectMap m_obmap;
   };
 
 typedef std::map<const char*, DuktapeObjectRegistration*, CmpStrOp> DuktapeObjectMap;
 class DuktapeObject;
 class OvmsScripts;
+class DuktapeConsoleCommand;
+
+class DuktapeCallbackParameter
+  {
+  public:
+    virtual ~DuktapeCallbackParameter() { }
+    /** Push the parameter onto the stack.
+     */
+    virtual int Push(duk_context *ctx) = 0;
+  };
 
 typedef struct
   {
@@ -159,13 +194,63 @@ typedef struct
       {
       DuktapeObject* instance;
       const char* method;
-      void* data;
+      DuktapeCallbackParameter* params;
       } dt_callback;
+    struct
+      {
+      const char *command;
+      DuktapeConsoleCommand* dcc;
+      int argc;
+      const char * const *argv;
+      } dt_command;
+    struct
+      {
+      DuktapeObject *instance;
+      bool decouple:1;
+      bool deregister:1;
+      } dt_deleteobject;
     } body;
   duktape_msg_t type;
   QueueHandle_t waitcompletion;
   OvmsWriter* writer;
   } duktape_queue_t;
+
+
+////////////////////////////////////////////////////////////////////////////////
+// DuktapeEvalJob: async background Javascript evaluation job
+// 
+// Basic usage:
+//  a) create job:              auto job = new DuktapeEvalJob(command)
+//  b) submit job to Duktape:   job->Dispatch()
+//  c) check job status:        if (job->CheckComplete())
+//  d) retrieve output:           job->GetOutput()
+//  e) finish:                  delete job
+// 
+class DuktapeEvalJob
+  {
+  public:
+    DuktapeEvalJob(std::string command, std::string id="", std::string client="");
+    ~DuktapeEvalJob();
+
+  public:
+    bool Dispatch(TickType_t queuewait=portMAX_DELAY);
+    bool CheckComplete(TickType_t semwait=0);
+    std::string& GetCommand() { return m_command; }
+    StringWriter& GetOutput() { return m_writer; }
+    std::string& GetID() { return m_id; }
+    std::string& GetClient() { return m_client; }
+
+  protected:
+    std::string           m_command;                // command to execute/evaluate
+    std::string           m_id;                     // arbitrary caller id for the job
+    std::string           m_client;                 // arbitrary caller id for the client
+    QueueHandle_t         m_waitcompletion;         // IPC semaphore
+    bool                  m_queued;                 // job has been queued
+    bool                  m_complete;               // job has been completed
+    StringWriter          m_writer;                 // output buffer
+    OvmsMutex             m_mutex;                  // concurrency protection
+  };
+
 
 ////////////////////////////////////////////////////////////////////////////////
 // DuktapeObject: coupled C++ / JS object
@@ -198,6 +283,8 @@ class DuktapeObject
   public:
     DuktapeObject();
     DuktapeObject(duk_context *ctx, int obj_idx);
+  protected:
+    // Don't delete. Decouple or Unref()
     virtual ~DuktapeObject();
 
   public:
@@ -209,6 +296,8 @@ class DuktapeObject
     bool Unref();
 
   public:
+    virtual void AfterCouple(duk_context *ctx, int obj_idx);
+    virtual void BeforeDecouple(duk_context *ctx);
     bool Couple(duk_context *ctx, int obj_idx);
     void Decouple(duk_context *ctx);
     bool IsCoupled() { return m_object != NULL; }
@@ -225,9 +314,9 @@ class DuktapeObject
     bool IsRegistered() { return m_registered; }
 
   public:
-    void RequestCallback(const char* method, void* data=NULL);
+    bool RequestCallback(const char* method, DuktapeCallbackParameter* params=nullptr);
     duk_ret_t DuktapeCallback(duk_context *ctx, duktape_queue_t &msg);
-    virtual duk_ret_t CallMethod(duk_context *ctx, const char* method, void* data=NULL);
+    virtual duk_ret_t CallMethod(duk_context *ctx, const char* method, DuktapeCallbackParameter* params=nullptr);
 
   public:
     duk_idx_t Push(duk_context *ctx);
@@ -246,9 +335,14 @@ class DuktapeObject
 class DuktapeConsoleCommand : public DuktapeObject
   {
   public:
-    DuktapeConsoleCommand(duk_context *ctx, int obj_idx, OvmsCommand* cmd, const char* module);
-    ~DuktapeConsoleCommand();
+    // Construct then call Couple() separately to ensure the correct AfterCouple()
+    // is called.
+    DuktapeConsoleCommand(OvmsCommand* cmd, const char* module);
 
+    void AfterCouple(duk_context *ctx, int obj_idx) override;
+    void BeforeDecouple(duk_context *ctx) override;
+  protected:
+    ~DuktapeConsoleCommand();
   public:
     OvmsCommand* m_cmd;
     std::string m_module;
@@ -261,6 +355,8 @@ class DuktapeConsoleCommand : public DuktapeObject
 
 class OvmsDuktape
   {
+  friend DuktapeEvalJob;
+
   public:
     OvmsDuktape();
     ~OvmsDuktape();
@@ -276,20 +372,31 @@ class OvmsDuktape
     bool DuktapeDispatch(duktape_queue_t* msg, TickType_t queuewait=portMAX_DELAY);
     void DuktapeDispatchWait(duktape_queue_t* msg);
 
+    void DukOvmsCommandRun(OvmsWriter* writer, const char * command, DuktapeConsoleCommand* dcc, int argc, const char* const* argv);
+
+    void DukTapeUnload(bool unload_modules = true);
+
+    void EventSystemShuttingDown(std::string event, void* data);
+
+    void Ticker1_Shutdown(std::string event, void* data);
   public:
     void  DuktapeEvalNoResult(const char* text, OvmsWriter* writer=NULL, const char* filename=NULL);
     float DuktapeEvalFloatResult(const char* text, OvmsWriter* writer=NULL);
     int   DuktapeEvalIntResult(const char* text, OvmsWriter* writer=NULL);
+    void DuktapeEvalCommand(OvmsWriter* writer, const char *command, DuktapeConsoleCommand* dcc, int argc, const char* const* argv);
     void  DuktapeReload();
     void  DuktapeCompact(bool wait=true);
-    void  DuktapeRequestCallback(DuktapeObject* instance, const char* method, void* data);
+    bool  DuktapeRequestCallback(DuktapeObject* instance, const char* method, DuktapeCallbackParameter* params);
     OvmsWriter* GetDuktapeWriter();
     void DukGetCallInfo(duk_context *ctx, std::string *filename, int *linenumber, std::string *function);
 
+    bool DuktapeRequestDelete(DuktapeObject* instance, bool decouple, bool deregister);
+
+  protected:
+    void NotifyDuktapeModuleUnloadAll(duk_context *ctx);
   public:
     void NotifyDuktapeModuleLoad(const char* filename);
     void NotifyDuktapeModuleUnload(const char* filename);
-    void NotifyDuktapeModuleUnloadAll();
     bool RegisterDuktapeConsoleCommand(duk_context *ctx, int obj_idx,
                                        const char* filename,
                                        const char* parent,
@@ -299,7 +406,9 @@ class OvmsDuktape
   public:
     void DukTapeInit();
     void DukTapeTask();
+    void ProcessJob(duktape_queue_t& msg);
     bool DukTapeAvailable() { return m_dukctx != NULL; }
+    bool InDukTapeTask() { return xTaskGetCurrentTaskHandle() == m_duktaskid; }
     duk_context* DukTapeContext() { return m_dukctx; }
     void EventScript(std::string event, void* data);
 

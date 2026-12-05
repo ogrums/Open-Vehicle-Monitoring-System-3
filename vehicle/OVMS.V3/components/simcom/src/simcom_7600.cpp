@@ -32,7 +32,7 @@
 static const char *TAG = "SIM7600";
 
 #include <string.h>
-#include "ovms_peripherals.h"
+#include "simcom_powering.h"
 #include "simcom_7600.h"
 
 const char model[] = "SIM7600";
@@ -46,7 +46,7 @@ class simcom7600Init
 simcom7600Init::simcom7600Init()
   {
   ESP_LOGI(TAG, "Registering SIM7600 modem driver (4650)");
-  MyModemFactory.RegisterModemDriver<simcom7600>(model,name);
+  MyCellularModemFactory.RegisterCellularModemDriver<simcom7600>(model,name);
   }
 
 simcom7600::simcom7600()
@@ -56,6 +56,10 @@ simcom7600::simcom7600()
 simcom7600::~simcom7600()
   {
   }
+
+std::string simcom7600::GetNetTypes() {
+  return "auto 2G 3G 4G";
+}
 
 const char* simcom7600::GetModel()
   {
@@ -67,26 +71,127 @@ const char* simcom7600::GetName()
   return name;
   }
 
+void simcom7600::StartupNMEA()
+  {
+  // Switch on GPS, subscribe to NMEA sentences…
+  //   2 = $..RMC -- UTC time & date
+  //  64 = $..GNS -- Position & fix data
+
+  // We need to do this a little differently from the standard, as SIM7600
+  // may start GPS on power up, and doesn't like us using CGPS=1,1 when
+  // it is already on. So workaround is to first CGPS=0.
+  // Also, the SIM7600 NMEA can be controlled via the NMEA MUX channel, so we
+  // can keep the CMD MUX channel clear for user commands and don't need to
+  // lock the channel.
+  if (m_modem->m_mux != NULL)
+    {
+    m_modem->muxtx(GetMuxChannelNMEA(), "AT+CGPS=0\r\n");
+    vTaskDelay(pdMS_TO_TICKS(2000));
+    // send single commands, as each can fail:
+    m_modem->muxtx(GetMuxChannelNMEA(), "AT+CGPSNMEA=258\r\n");
+    vTaskDelay(pdMS_TO_TICKS(20));
+    m_modem->muxtx(GetMuxChannelNMEA(), "AT+CGPSINFOCFG=5,258\r\n");
+    vTaskDelay(pdMS_TO_TICKS(20));
+    m_modem->muxtx(GetMuxChannelNMEA(), "AT+CGPS=1,1\r\n");
+    }
+  else
+    { ESP_LOGE(TAG, "Attempt to transmit on non running mux"); }
+  }
+
+void simcom7600::ShutdownNMEA()
+  {
+  // Switch off GPS:
+  if (m_modem->m_mux != NULL)
+    {
+    // send single commands, as each can fail:
+    m_modem->muxtx(GetMuxChannelNMEA(), "AT+CGPSNMEA=0\r\n");
+    vTaskDelay(pdMS_TO_TICKS(20));
+    m_modem->muxtx(GetMuxChannelNMEA(), "AT+CGPSINFOCFG=0\r\n");
+    vTaskDelay(pdMS_TO_TICKS(100));
+    m_modem->muxtx(GetMuxChannelNMEA(), "AT+CGPS=0\r\n");
+    }
+  else
+    { ESP_LOGE(TAG, "Attempt to transmit on non running mux"); }
+  }
+
+  void simcom7600::StatusPoller()
+  {
+  if (m_modem->m_mux != NULL)
+    {
+    // The ESP32 UART queue has a capacity of 128 bytes, NMEA and PPP data may be
+    // coming in concurrently, and we cannot use flow control.
+    // Reduce the queue stress by distributing the status poll:
+    switch (++m_statuspoller_step)
+      {
+      case 1:
+        m_modem->muxtx(GetMuxChannelPOLL(), "AT+CREG?;+CGREG?;+CEREG?;+CCLK?;+CSQ\r\n");
+        // → ~ 80 bytes, e.g.
+        //  +CREG: 1,5  +CGREG: 1,5  +CEREG: 1,5  +CCLK: "22/09/09,12:54:41+08"  +CSQ: 13,99  
+        break;
+      case 2:
+        m_modem->muxtx(GetMuxChannelPOLL(), "AT+CPSI?\r\n");
+        // → ~ 85 bytes, e.g.
+        //  +CPSI: LTE,Online,262-02,0xB0F5,13179412,448,EUTRAN-BAND1,100,4,4,-122,-1184,-874,9  
+        break;
+      case 3:
+        m_modem->muxtx(GetMuxChannelPOLL(), "AT+COPS?\r\n");
+        // → ~ 35 bytes, e.g.
+        //  +COPS: 0,0,"vodafone.de Hologram",7  
+
+        // done, fallthrough:
+        FALLTHROUGH;
+      default:
+        m_statuspoller_step = 0;
+        break;
+      }
+    }
+  }
+
+
+void simcom7600::PowerOff()
+  {
+  ESP_LOGV(TAG, "Power Off");
+  modemdriver::PowerSleep(false);
+  uart_wait_tx_done(m_modem->m_uartnum, portMAX_DELAY);
+  uart_flush(m_modem->m_uartnum); // Flush the ring buffer, to try to address MUX start issues
+  SimcomPowerOff(3000);
+  }
+
 void simcom7600::PowerCycle()
   {
-  ESP_LOGI(TAG, "Power Cycle (SIM7600)");
-  uart_flush(m_modem->m_uartnum); // Flush the ring buffer, to try to address MUX start issues
-#ifdef CONFIG_OVMS_COMP_MAX7317
-  MyPeripherals->m_max7317->Output(MODEM_EGPIO_PWR, 0); // Modem EN/PWR line low
-  MyPeripherals->m_max7317->Output(MODEM_EGPIO_PWR, 1); // Modem EN/PWR line high
-  vTaskDelay(2000 / portTICK_PERIOD_MS);
-  MyPeripherals->m_max7317->Output(MODEM_EGPIO_PWR, 0); // Modem EN/PWR line low
-#endif // #ifdef CONFIG_OVMS_COMP_MAX7317
+  ESP_LOGV(TAG, "Power Cycle");
+  uart_wait_tx_done(m_modem->m_uartnum, portMAX_DELAY);
+  uart_flush(m_modem->m_uartnum);       // Flush the ring buffer, to try to address MUX start issues
+  SimcomPowerCycle(-1, 500, 3000);
   }
 
 bool simcom7600::State1Leave(modem::modem_state1_t oldstate)
   {
-  return false;
+  return modemdriver::State1Leave(oldstate);
   }
 
 bool simcom7600::State1Enter(modem::modem_state1_t newstate)
   {
-  return false;
+  if (newstate == modem::PoweringOff)
+    {
+    m_modem->ClearNetMetrics();
+    m_modem->StopPPP();
+    m_modem->StopNMEA();
+    MyEvents.SignalEvent("system.modem.stop",NULL);
+    PowerOff();
+    m_modem->m_state1_timeout_ticks = 20;
+    m_modem->m_state1_timeout_goto = modem::CheckPowerOff;
+    return true;
+    }
+  if (newstate == modem::PoweredOn)
+    {
+    m_modem->ClearNetMetrics();
+    MyEvents.SignalEvent("system.modem.poweredon", NULL);
+    m_modem->m_state1_timeout_ticks = 40;
+    m_modem->m_state1_timeout_goto = modem::PoweringOn;
+    return true;
+    }
+  return modemdriver::State1Enter(newstate);
   }
 
 modem::modem_state1_t simcom7600::State1Activity(modem::modem_state1_t curstate)
@@ -100,7 +205,7 @@ modem::modem_state1_t simcom7600::State1Activity(modem::modem_state1_t curstate)
     return modem::None;
     }
 
-  return curstate;
+  return modemdriver::State1Activity(curstate);
   }
 
 modem::modem_state1_t simcom7600::State1Ticker1(modem::modem_state1_t curstate)
@@ -114,17 +219,28 @@ modem::modem_state1_t simcom7600::State1Ticker1(modem::modem_state1_t curstate)
     switch (m_modem->m_state1_ticker)
       {
       case 10:
-        m_modem->tx("AT+CPIN?;+CREG=1;+CTZU=1;+CTZR=1;+CLIP=1;+CMGF=1;+CNMI=1,2,0,0,0;+CSDH=1;+CMEE=2;+CSQ;+AUTOCSQ=1,1;E0;S0=0\r\n");
+        m_modem->tx("AT+CPIN?;+CREG=1;+CGREG=1;+CEREG=1;+CTZU=1;+CTZR=1;+CLIP=1;+CMGF=1;+CNMI=1,2,0,0,0;+CSDH=1;+CMEE=2;+CSQ;+AUTOCSQ=1,1;E0;S0=0\r\n");
         break;
       case 12:
-        m_modem->tx("AT+CGMR;+ICCID\r\n");
+        m_modem->tx("AT+CGMR;+CICCID\r\n");
         break;
       case 20:
-        m_modem->tx("AT+CMUX=0\r\n");
+        // start MUX mode, route URCs to MUX channel 3 (POLL)
+        // Note: NMEA URCs will now also be sent on channel 3 by the SIMCOM 7600;
+        //    without +CATR, NMEA URCs are sent identically on all channels;
+        //    there is no option to route these separately to channel 1 (NMEA)
+        m_modem->tx("AT+CMUX=0;+CATR=6\r\n");
         break;
       }
     return modem::None;
     }
+  
+  if (curstate == modem::PoweringOn)
+      {
+      // min 11s    typical 12s 
+      // for uart to start
+      if (m_modem->m_state1_ticker > 10) m_modem->tx("AT\r\n");
+      }
 
-  return curstate;
+  return modemdriver::State1Ticker1(curstate);
   }
